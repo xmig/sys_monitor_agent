@@ -78,7 +78,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.16.1 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
+std::string VERSION = "1.16.2 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -1612,6 +1612,10 @@ int main(int argc, char* argv[]) {
         if (argc < 4) {
             usage_massage(argv[0], params);
             return EXIT_FAILURE;
+        }
+        // Unlike --apikey, the environment is not shown by `ps`, which this agent also broadcasts.
+        if (const char * key = std::getenv("SYSMON_APIKEY"); key != nullptr && *key != '\0') {
+            APP_KEY = key;
         }
         auto address = argv[1];
         auto port = argv[2];

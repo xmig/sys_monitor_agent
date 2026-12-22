@@ -43,3 +43,12 @@ example - for test print:
 
 example - for prod as daemon:
 ./sys_monitor_agent 127.0.0.1 9999 30 --actions='tcp:30,disk:30[/],ps:30,df:30[/],net:30,memory:30,python:30,docker:60' -d
+
+Running as a systemd service (instead of -d; restarts after a failure, errors go to the journal):
+./compile.sh
+sudo ./install-service.sh
+sudo nano /etc/sys_monitor_agent.env      # address, port, API key, actions
+sudo systemctl enable --now sys_monitor_agent
+journalctl -u sys_monitor_agent -f
+
+The API key may be given in the SYSMON_APIKEY environment variable: unlike --apikey, `ps` does not show it.

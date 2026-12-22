@@ -1,0 +1,33 @@
+[Unit]
+Description=System monitoring agent
+Wants=network-online.target
+After=network-online.target
+# keep trying however long the failure lasts
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/sys_monitor_agent.env
+ExecStart=/usr/local/bin/sys_monitor_agent ${SYSMON_ADDRESS} ${SYSMON_PORT} ${SYSMON_PERIOD} --actions=${SYSMON_ACTIONS} $SYSMON_OPTIONS
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+# An unprivileged user, made by install-service.sh. What needs more is given in a drop-in
+# (systemctl edit sys_monitor_agent):
+#   docker:N                 SupplementaryGroups=docker   (as powerful as root)
+# Not DynamicUser: D-Bus may refuse it, and hostinfo needs D-Bus.
+User=sysmon
+# iftop-result.txt is read from here. Not StateDirectory: it would add a mount to `df`.
+WorkingDirectory=/var/lib/sys_monitor_agent
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
