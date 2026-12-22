@@ -30,16 +30,25 @@
 #include <net/if_dl.h>
 #endif
 
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+#include <atomic>
+#include <cerrno>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
-#include <utility>
 #include <vector>
 #include <algorithm>
-#include <numeric>
 #include <utility>
 #include <boost/algorithm/string.hpp>
 #include <boost/asio.hpp>
-#include <boost/unordered_map.hpp>
+#include <boost/json/src.hpp>   // header-only: the library is compiled into this file
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,10 +73,11 @@ namespace ssl = boost::asio::ssl;
 
 namespace beast = boost::beast;
 namespace http = beast::http;
+namespace json = boost::json;
 
-typedef unsigned long int ulong;
+extern char ** environ;
 
-std::string VERSION = "1.14.2 (free) tcp host dailyreport hostinfo iftop xtext kill_mem";
+std::string VERSION = "1.15.0 (free) tcp host dailyreport hostinfo iftop xtest";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -77,10 +87,6 @@ std::string SYSTEM_ROOT = "/";
 
 std::string get_app_key() {
     return APP_KEY;
-}
-
-void signalHandler(int signal) {
-    exit(EXIT_SUCCESS);
 }
 
 void daemonize() {
@@ -107,9 +113,6 @@ void daemonize() {
     open("/dev/null", O_RDONLY);
     open("/dev/null", O_WRONLY);
     open("/dev/null", O_WRONLY);
-
-    signal(SIGTERM, signalHandler);
-    signal(SIGINT, signalHandler);
 }
 
 #ifdef USESSL
@@ -143,7 +146,7 @@ public:
         req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
         req.set(http::field::content_type, "application/json");
 
-        req.body() = "{\"text\":" "\"" + message + "\"}";
+        req.body() = json::serialize(json::object{{"text", message}});
 
         req.prepare_payload();
 
@@ -217,37 +220,107 @@ int main() {
 }
 #endif
 
-uint64_t time_current_seconds() {
-    using namespace std::chrono;
-    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-}
-
 uint64_t time_current_milliseconds() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-void
-tick(boost::asio::steady_timer& timer, int seconds)
-{
-    timer.expires_after(std::chrono::seconds(seconds));
-    std::cout << "tick:: " << time_current_milliseconds() << std::endl;
-    timer.async_wait([&, seconds](auto) { tick(timer, seconds); });
-}
 
+/** Set on SIGINT/SIGTERM: running external commands are killed instead of being waited for. */
+std::atomic<bool> stopping{false};
 
-std::string exec_command(const char * cmd) {
-    std::string result;
+constexpr std::chrono::seconds COMMAND_TIMEOUT{10};
 
-    std::unique_ptr<FILE, int(*)(FILE*)> pipe(popen(cmd, "r"), static_cast<int(*)(FILE*)>(pclose));
-    if (!pipe) {
-        throw std::runtime_error("Cannot run command [" + std::string(cmd) + "]");
+struct CommandResult {
+    std::string output;
+    int exit_code = -1;
+};
+
+/** Runs a shell command; throws if it cannot be started, is not installed or exceeds the timeout. */
+CommandResult run_command(const std::string & cmd, std::chrono::seconds timeout = COMMAND_TIMEOUT) {
+    using clock = std::chrono::steady_clock;
+
+    int fds[2];
+#ifdef __APPLE__
+    const int pipe_result = pipe(fds);
+#else
+    const int pipe_result = pipe2(fds, O_CLOEXEC);
+#endif
+    if (pipe_result != 0) {
+        throw std::runtime_error("Cannot create a pipe for [" + cmd + "]");
     }
 
-    for (std::array<char, 1024> buffer{}; fgets(buffer.data(), buffer.size() - 1, pipe.get()) != nullptr;) {
-        result += std::string(buffer.data());
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    short flags = POSIX_SPAWN_SETPGROUP;    // own group: a timeout kills the whole pipeline
+#ifdef __APPLE__
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;   // there is no pipe2()
+    posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+#endif
+    posix_spawnattr_setflags(&attributes, flags);
+    posix_spawnattr_setpgroup(&attributes, 0);
+
+    char shell[] = "sh", option[] = "-c";
+    std::string command = cmd;
+    char * argv[] = {shell, option, command.data(), nullptr};
+    pid_t pid = -1;
+    const int spawn_error = posix_spawn(&pid, "/bin/sh", &actions, &attributes, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    close(fds[1]);
+    if (spawn_error != 0) {
+        close(fds[0]);
+        throw std::runtime_error("Cannot run [" + cmd + "]: " + std::strerror(spawn_error));
+    }
+
+    const auto deadline = clock::now() + timeout;
+    auto expired = [&] { return stopping || clock::now() >= deadline; };
+
+    CommandResult result;
+    bool finished = false;
+    std::array<char, 16384> buffer;
+    while (!finished && !expired()) {
+        pollfd poll_fd{fds[0], POLLIN, 0};
+        if (poll(&poll_fd, 1, 200) <= 0) {
+            continue;   // nothing yet, or interrupted
+        }
+        const auto count = read(fds[0], buffer.data(), buffer.size());
+        if (count > 0) {
+            result.output.append(buffer.data(), static_cast<size_t>(count));
+        } else if (count == 0 || errno != EINTR) {
+            finished = true;
+        }
+    }
+    close(fds[0]);
+
+    int status = 0;
+    pid_t waited = 0;
+    while (finished && (waited = waitpid(pid, &status, WNOHANG)) == 0 && !expired()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (waited == 0) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        throw std::runtime_error("[" + cmd + "] " + (stopping ? "interrupted" : "timed out"));
+    }
+    result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (result.exit_code == 127) {
+        throw std::runtime_error("[" + cmd + "] is not installed");
     }
     return result;
+}
+
+/** For commands that always print something when they work. */
+std::string command_output(const std::string & cmd) {
+    auto result = run_command(cmd);
+    if (result.output.empty()) {
+        throw std::runtime_error("[" + cmd + "] printed nothing, exit code " + std::to_string(result.exit_code));
+    }
+    return result.output;
 }
 
 /** string & json tools */
@@ -262,49 +335,35 @@ std::string trim(const std::string &str) {
 }
 
 
-std::string join(const std::vector<std::string> & parts, const std::string & delemiter) {
-    if (parts.empty()) {
-        return "";
+std::string join(const std::vector<std::string> & parts, const std::string & delimiter) {
+    std::string result;
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i > 0) {
+            result += delimiter;
+        }
+        result += parts[i];
     }
-    return std::accumulate(std::next(parts.begin()), parts.end(), parts[0],
-                           [&delemiter](std::string a, std::string b) {
-                               return a + delemiter + b;
-                           }
-    );
+    return result;
 }
 
 std::vector<std::string> split(const std::string & line, const std::string & separator) {
     std::vector<std::string> result;
     boost::split(result, line, boost::is_any_of(separator), boost::token_compress_on);
-
     return result;
 }
 
-std::vector<std::string> split_trim(const std::string & line, const std::string & separator) {
+/** Like split(), but an empty string gives no items rather than one empty item. */
+std::vector<std::string> split_list(const std::string & line, const std::string & separator) {
     std::vector<std::string> result;
-    boost::split(result, line, boost::is_any_of(separator), boost::token_compress_on);
-    return result;
-}
-
-std::string json_escape(const std::string & value) {
-    std::string result;
-    result.reserve(value.size());
-    for (unsigned char c : value) {
-        if (c == '"' || c == '\\') {
-            result += '\\';
-            result += static_cast<char>(c);
-        } else if (c < 0x20) {
-            char code[7];
-            std::snprintf(code, sizeof(code), "\\u%04x", static_cast<unsigned>(c));
-            result += code;
-        } else {
-            result += static_cast<char>(c);
+    for (auto & part : split(line, separator)) {
+        if (auto item = trim(part); !item.empty()) {
+            result.push_back(std::move(item));
         }
     }
     return result;
 }
 
-/** Cuts to max_bytes without splitting a UTF-8 character: the receiver decodes packets strictly. */
+/** Cuts to max_bytes without splitting a UTF-8 character. */
 std::string truncate_utf8(const std::string & value, size_t max_bytes) {
     if (value.size() <= max_bytes) {
         return value;
@@ -316,489 +375,574 @@ std::string truncate_utf8(const std::string & value, size_t max_bytes) {
     return value.substr(0, end);
 }
 
+/** Replaces invalid UTF-8 with '?': the receiver rejects a packet with a single bad byte. */
+std::string valid_utf8(const std::string & value) {
+    std::string result;
+    result.reserve(value.size());
+    auto byte = [&value](size_t i) { return i < value.size() ? static_cast<unsigned char>(value[i]) : 0u; };
+
+    for (size_t i = 0; i < value.size();) {
+        const unsigned lead = byte(i);
+        const unsigned second = byte(i + 1);
+        size_t length = 0;
+        if (lead < 0x80)                       length = 1;
+        else if (lead >= 0xC2 && lead <= 0xDF) length = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF) length = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4) length = 4;
+
+        bool valid = length > 0;
+        for (size_t n = 1; valid && n < length; n++) {
+            valid = (byte(i + n) & 0xC0) == 0x80;
+        }
+        // overlong forms, surrogates and code points above U+10FFFF
+        if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F)
+            || (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F)) {
+            valid = false;
+        }
+        if (valid) {
+            result.append(value, i, length);
+            i += length;
+        } else {
+            result += '?';
+            i++;
+        }
+    }
+    return result;
+}
+
+using Fields = std::vector<std::pair<std::string, std::string>>;
+
+json::object as_json_object(const Fields & fields) {
+    json::object result;
+    for (const auto & [name, value] : fields) {
+        result[valid_utf8(name)] = valid_utf8(value);
+    }
+    return result;
+}
+
 // The largest IPv4 UDP payload, and what remains of it for "data" after the common fields.
 constexpr size_t MAX_UDP_PAYLOAD = 65507;
 constexpr size_t MAX_DATA_BYTES = MAX_UDP_PAYLOAD - 1024;
 constexpr size_t MAX_COMMAND_BYTES = 500;   // the backend stores no more than this
 
-/** Joins rows into a JSON array that fits one datagram; put the important rows first. */
-std::string rows_as_json_array(const std::vector<std::string> & rows, const std::string & action) {
-    std::string result = "[";
+/** Keeps as many rows as fit one datagram; put the important rows first. */
+json::array fit_packet(json::array rows, const std::string & action) {
+    size_t bytes = 2;
     size_t used = 0;
     for (; used < rows.size(); ++used) {
-        if (result.size() + rows[used].size() + 2 > MAX_DATA_BYTES) {
+        bytes += json::serialize(rows[used]).size() + 1;
+        if (bytes > MAX_DATA_BYTES) {
             break;
         }
-        if (used > 0) {
-            result += ",";
-        }
-        result += rows[used];
     }
     if (used < rows.size()) {
         std::cerr << action << ": packet is full, " << rows.size() - used
                   << " of " << rows.size() << " rows dropped\n";
+        rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(used), rows.end());
     }
-    return result + "]";
+    return rows;
 }
 
-std::string as_json_string(std::vector<std::pair<std::string, std::string>> & fields) {
-    std::vector<std::string> data;
-    for (const auto& item : fields) {
-        auto name = item.first;
-        auto value = json_escape(item.second);
-
-        auto result_str = "\"" + json_escape(name) + "\"";
-        result_str += ":";
-        result_str += "\"" + value + "\"";
-        data.push_back(result_str);
-    }
-    auto result =  join(data, ",");
-    return "{" + result + "}";
-}
-
-std::string actual_hostname;
-std::string get_hostname() {
-    if (!actual_hostname.empty()) {
-        return actual_hostname;
-    }
-    char hostname[256];
-    if (gethostname(hostname, sizeof(hostname)) == 0) {
-        actual_hostname = std::string(hostname);
-    }
-    return actual_hostname;
+const std::string & get_hostname() {
+    static const std::string name = [] {
+        char hostname[256] = {};
+        return gethostname(hostname, sizeof(hostname) - 1) == 0 ? std::string(hostname) : std::string();
+    }();
+    return name;
 }
 
 
-std::string inject_common_data(const std::string & action, const std::string & data) {
-    return "{"
-           "\"action\":   \"monitor-" + action + "\""
-            ",\"appkey\":"  "\"" + get_app_key() + "\""
-            ",\"host\":"  "\"" + get_hostname() + "\""
-            ",\"time\":"  "\"" + std::to_string(time(0)) + "\""
-            ",\"data\":" + data +
-           "}";
+std::string inject_common_data(const std::string & action, json::value data) {
+    json::object packet;
+    packet["action"] = "monitor-" + action;
+    packet["appkey"] = valid_utf8(get_app_key());
+    packet["host"] = valid_utf8(get_hostname());
+    packet["time"] = std::to_string(time(nullptr));
+    packet["data"] = std::move(data);
+    return json::serialize(packet);
 }
 
 
 struct NetworkStats {
-    std::string name;
-    unsigned long rx_bytes;
-    unsigned long tx_bytes;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
 };
 
-
-std::vector<NetworkStats> network_start_status;
-uint64_t time_network_start;
-
-std::vector<NetworkStats> getNetworkStats() {
+std::map<std::string, NetworkStats> getNetworkStats() {
+    std::map<std::string, NetworkStats> result;
 #ifdef __APPLE__
-    std::vector<NetworkStats> result;
     struct ifaddrs *ifap = nullptr;
     if (getifaddrs(&ifap) == 0) {
         for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
             if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_LINK && ifa->ifa_data) {
                 struct if_data *ifd = reinterpret_cast<struct if_data *>(ifa->ifa_data);
-                result.push_back(NetworkStats{ifa->ifa_name,
-                                              static_cast<unsigned long>(ifd->ifi_ibytes),
-                                              static_cast<unsigned long>(ifd->ifi_obytes)});
+                result[ifa->ifa_name] = NetworkStats{ifd->ifi_ibytes, ifd->ifi_obytes};
             }
         }
         freeifaddrs(ifap);
     }
-    return result;
 #else
     std::ifstream net_dev("/proc/net/dev");
-    std::vector<NetworkStats> result;
-    bool reade_for_process = false;
     std::string line;
-
     while (std::getline(net_dev, line)) {
-        if (! reade_for_process) {
-            reade_for_process = line.find("compressed") != std::string::npos;
+        const auto colon = line.rfind(':');   // the two header lines have none
+        if (colon == std::string::npos) {
             continue;
         }
-        char name[31];
-        unsigned long rx_bytes, tx_bytes;
-        std::sscanf(line.c_str(), "%30s %lu %*s %*s %*s %*s %*s %*s %*s %lu", name, &rx_bytes, &tx_bytes);
-        result.push_back(NetworkStats{name, rx_bytes, tx_bytes});
-    }
-
-    return result;
-#endif
-}
-
-
-std::string network_usage() {
-    std::vector<std::string>  result;
-
-    if (network_start_status.empty()) {
-        network_start_status = getNetworkStats();
-        time_network_start = time_current_milliseconds();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    }
-
-    auto network_stop_status = getNetworkStats();
-    auto time_network_stop = time_current_milliseconds();
-    float duration = (time_network_stop - time_network_start) / 1000.0f;
-    if (duration <= 0.0f) {
-        duration = 1.0f;
-    }
-
-    time_network_start = time_network_stop;
-
-    for (ulong i=0; i<network_start_status.size(); i++) {
-        if (i >= network_stop_status.size()) break;
-        auto n1 = network_start_status[i];
-        auto n2 = network_stop_status[i];
-        auto name = n1.name;
-        if (!name.empty() && ':' == name.back()) {
-            name.pop_back();
+        unsigned long long rx_bytes, tx_bytes;
+        if (std::sscanf(line.c_str() + colon + 1, "%llu %*s %*s %*s %*s %*s %*s %*s %llu", &rx_bytes, &tx_bytes) == 2) {
+            result[trim(line.substr(0, colon))] = NetworkStats{rx_bytes, tx_bytes};
         }
-        auto rx_diff = n2.rx_bytes >= n1.rx_bytes ? (n2.rx_bytes - n1.rx_bytes) : 0;
-        auto tx_diff = n2.tx_bytes >= n1.tx_bytes ? (n2.tx_bytes - n1.tx_bytes) : 0;
-        result.push_back(
-          "{ \"name\":\""       + name + "\""
-        + ", \"read\":"         + std::to_string(rx_diff / duration)
-        + ", \"transfer\":"     + std::to_string(tx_diff / duration) + "}");
     }
-    network_start_status = network_stop_status;
-    return "[" + join(result, ",") + "]";
-}
-
-std::string network_usage_report(std::string hostname) {
-    auto net = network_usage();
-    return inject_common_data("net", net);
+#endif
+    return result;
 }
 
 
-std::string get_memory_info() {
+/** Rates since the previous call. Not reentrant: one metric is never collected twice at a time. */
+json::value network_usage() {
+    using clock = std::chrono::steady_clock;
+    static std::map<std::string, NetworkStats> previous;
+    static clock::time_point previous_time;
+
+    if (previous.empty()) {
+        previous = getNetworkStats();
+        previous_time = clock::now();
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+
+    auto current = getNetworkStats();
+    const auto now = clock::now();
+    const double duration = std::max(std::chrono::duration<double>(now - previous_time).count(), 0.001);
+
+    json::array result;
+    for (const auto & [name, stats] : current) {
+        const auto before = previous.find(name);
+        if (before == previous.end()) {
+            continue;   // a new interface has no rate until the next packet
+        }
+        auto rate = [duration](uint64_t from, uint64_t to) {
+            return to >= from ? static_cast<double>(to - from) / duration : 0.0;   // counter was reset
+        };
+        result.push_back({{"name", valid_utf8(name)},
+                          {"read", rate(before->second.rx_bytes, stats.rx_bytes)},
+                          {"transfer", rate(before->second.tx_bytes, stats.tx_bytes)}});
+    }
+    previous = std::move(current);
+    previous_time = now;
+    return result;
+}
+
+
+json::value get_memory_info() {
+    json::array result;
+    auto add = [&result](const std::string & name, uint64_t kilobytes) {
+        json::object item;
+        item[name] = kilobytes;
+        result.push_back(std::move(item));
+    };
 #ifdef __APPLE__
-    std::vector<std::string> result;
     int64_t total_mem = 0;
     size_t len = sizeof(total_mem);
     if (sysctlbyname("hw.memsize", &total_mem, &len, nullptr, 0) == 0) {
-        result.push_back("{\"MemTotal\":" + std::to_string(total_mem / 1024) + "}");
+        add("MemTotal", static_cast<uint64_t>(total_mem) / 1024);
     }
     vm_size_t page_size = 0;
     mach_port_t mach_port = mach_host_self();
-    mach_msg_type_number_t count = sizeof(vm_statistics64_data_t) / sizeof(integer_t);
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     vm_statistics64_data_t vm_stats;
     if (host_page_size(mach_port, &page_size) == KERN_SUCCESS &&
         host_statistics64(mach_port, HOST_VM_INFO64, (host_info64_t)&vm_stats, &count) == KERN_SUCCESS) {
-        uint64_t free_mem = (uint64_t)vm_stats.free_count * (uint64_t)page_size / 1024;
-        uint64_t active_mem = (uint64_t)vm_stats.active_count * (uint64_t)page_size / 1024;
-        uint64_t inactive_mem = (uint64_t)vm_stats.inactive_count * (uint64_t)page_size / 1024;
-        uint64_t wired_mem = (uint64_t)vm_stats.wire_count * (uint64_t)page_size / 1024;
-        uint64_t compressed_mem = (uint64_t)vm_stats.compressor_page_count * (uint64_t)page_size / 1024;
-        uint64_t available_mem = free_mem + inactive_mem;
-
-        result.push_back("{\"MemFree\":" + std::to_string(free_mem) + "}");
-        result.push_back("{\"MemAvailable\":" + std::to_string(available_mem) + "}");
-        result.push_back("{\"Active\":" + std::to_string(active_mem) + "}");
-        result.push_back("{\"Inactive\":" + std::to_string(inactive_mem) + "}");
-        result.push_back("{\"Wired\":" + std::to_string(wired_mem) + "}");
-        result.push_back("{\"Compressed\":" + std::to_string(compressed_mem) + "}");
+        auto kilobytes = [page_size](uint64_t pages) { return pages * page_size / 1024; };
+        add("MemFree", kilobytes(vm_stats.free_count));
+        add("MemAvailable", kilobytes(uint64_t(vm_stats.free_count) + vm_stats.inactive_count));
+        add("Active", kilobytes(vm_stats.active_count));
+        add("Inactive", kilobytes(vm_stats.inactive_count));
+        add("Wired", kilobytes(vm_stats.wire_count));
+        add("Compressed", kilobytes(vm_stats.compressor_page_count));
     }
-    return "[" + join(result, ",") + "]";
+    mach_port_deallocate(mach_task_self(), mach_port);
 #else
+    constexpr size_t max_lines = 20;
     std::ifstream file("/proc/meminfo");
-    int count_processed_lines = 20;
-    std::vector<std::string> result;
-
-    for (int i = 0; i < count_processed_lines; i++) {
-        std::string line;
-        std::getline(file, line);
+    std::string line;
+    while (result.size() < max_lines && std::getline(file, line)) {
         std::istringstream iss(line);
-
         std::string name;
-        unsigned long long value;
-        iss >> name >> value;
-        if (':' == name.back()) {
-            name.pop_back();
+        uint64_t value;
+        if (iss >> name >> value) {
+            if (name.back() == ':') {
+                name.pop_back();
+            }
+            add(name, value);
         }
-        result.push_back("{\"" + name + "\":" + std::to_string(value) + "}");
     }
-    return "[" + join(result, ",") + "]";
 #endif
+    if (result.empty()) {
+        throw std::runtime_error("memory statistics are not available");
+    }
+    return result;
 }
 
-std::string memory_report(std::string hostname) {
-    auto memory = get_memory_info();
-    return inject_common_data("memory", memory);
-}
-
-std::string get_uptime() {
+uint64_t get_uptime() {
 #ifdef __APPLE__
     struct timeval boottime;
     size_t len = sizeof(boottime);
     int mib[2] = {CTL_KERN, KERN_BOOTTIME};
     if (sysctl(mib, 2, &boottime, &len, nullptr, 0) == 0) {
-        time_t bsec = boottime.tv_sec;
-        time_t now = time(nullptr);
-        return std::to_string(now - bsec);
+        return static_cast<uint64_t>(time(nullptr) - boottime.tv_sec);
     }
-    return "0";
+    return 0;
 #else
     std::ifstream file("/proc/uptime");
-    std::string line;
-    std::getline(file, line);
-    std::istringstream iss(line);
-
-    unsigned long long uptime, idletime;
-    iss >> uptime >> idletime;
-    return std::to_string(uptime);
+    double uptime = 0;
+    file >> uptime;
+    return static_cast<uint64_t>(uptime);
 #endif
 }
 
 
 struct CPUStats {
-    uint64_t user;
-    uint64_t nice;
-    uint64_t system;
-    uint64_t idle;
-    uint64_t iowait;
-    uint64_t irq;
-    uint64_t softirq;
-    uint64_t steal;
+    uint64_t user = 0;
+    uint64_t nice = 0;
+    uint64_t system = 0;
+    uint64_t idle = 0;
+    uint64_t iowait = 0;
+    uint64_t irq = 0;
+    uint64_t softirq = 0;
+    uint64_t steal = 0;
 };
 
 
-std::vector<CPUStats> read_CPU_stats(int nproc) {
-#ifdef __APPLE__
+/** The whole machine first, then every core. */
+std::vector<CPUStats> read_CPU_stats() {
     std::vector<CPUStats> result;
-
-    // Overall CPU stats (index 0)
+#ifdef __APPLE__
+    mach_port_t host_port = mach_host_self();
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
     host_cpu_load_info_data_t host_info;
-    mach_port_t host_port = mach_host_self();
+    CPUStats total;
     if (host_statistics(host_port, HOST_CPU_LOAD_INFO, (host_info_t)&host_info, &count) == KERN_SUCCESS) {
-        result.push_back(CPUStats{
-            static_cast<uint64_t>(host_info.cpu_ticks[CPU_STATE_USER]),
-            static_cast<uint64_t>(host_info.cpu_ticks[CPU_STATE_NICE]),
-            static_cast<uint64_t>(host_info.cpu_ticks[CPU_STATE_SYSTEM]),
-            static_cast<uint64_t>(host_info.cpu_ticks[CPU_STATE_IDLE]),
-            0, 0, 0, 0
-        });
-    } else {
-        result.push_back(CPUStats{0, 0, 0, 0, 0, 0, 0, 0});
+        total.user = host_info.cpu_ticks[CPU_STATE_USER];
+        total.nice = host_info.cpu_ticks[CPU_STATE_NICE];
+        total.system = host_info.cpu_ticks[CPU_STATE_SYSTEM];
+        total.idle = host_info.cpu_ticks[CPU_STATE_IDLE];
     }
+    result.push_back(total);
 
-    // Per-core CPU stats (indices 1..nproc)
     natural_t num_cpus = 0;
     processor_info_array_t cpu_info = nullptr;
     mach_msg_type_number_t num_cpu_info = 0;
     if (host_processor_info(host_port, PROCESSOR_CPU_LOAD_INFO, &num_cpus, &cpu_info, &num_cpu_info) == KERN_SUCCESS) {
         for (natural_t i = 0; i < num_cpus; ++i) {
-            uint64_t u = cpu_info[CPU_STATE_MAX * i + CPU_STATE_USER];
-            uint64_t n = cpu_info[CPU_STATE_MAX * i + CPU_STATE_NICE];
-            uint64_t s = cpu_info[CPU_STATE_MAX * i + CPU_STATE_SYSTEM];
-            uint64_t id = cpu_info[CPU_STATE_MAX * i + CPU_STATE_IDLE];
-            result.push_back(CPUStats{u, n, s, id, 0, 0, 0, 0});
+            const auto * ticks = reinterpret_cast<unsigned *>(cpu_info + CPU_STATE_MAX * i);
+            CPUStats core;
+            core.user = ticks[CPU_STATE_USER];
+            core.nice = ticks[CPU_STATE_NICE];
+            core.system = ticks[CPU_STATE_SYSTEM];
+            core.idle = ticks[CPU_STATE_IDLE];
+            result.push_back(core);
         }
         vm_deallocate(mach_task_self(), (vm_address_t)cpu_info, num_cpu_info * sizeof(integer_t));
     }
-
-    while (result.size() < static_cast<size_t>(nproc + 1)) {
-        result.push_back(CPUStats{0, 0, 0, 0, 0, 0, 0, 0});
-    }
-    return result;
+    mach_port_deallocate(mach_task_self(), host_port);
 #else
     std::ifstream file("/proc/stat");
-    std::vector<CPUStats> result;
-
-    for (int i=0; i< nproc +1; i++) {   // first line which contains overall CPU stats
-        std::string line;
-        std::getline(file, line);
+    std::string line;
+    while (std::getline(file, line) && line.compare(0, 3, "cpu") == 0) {
         std::istringstream iss(line);
         std::string cpu;
-        unsigned long long user, nice, system, idle, iowait, irq, softirq, steal;
-        iss >> cpu >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal;
-        result.push_back(CPUStats{user, nice, system, idle, iowait, irq, softirq, steal});
+        CPUStats s;
+        iss >> cpu >> s.user >> s.nice >> s.system >> s.idle >> s.iowait >> s.irq >> s.softirq >> s.steal;
+        result.push_back(s);
+    }
+#endif
+    if (result.empty()) {
+        throw std::runtime_error("cpu statistics are not available");
     }
     return result;
-#endif
 }
 
-float calculate_CPU_usage(const CPUStats& start, const CPUStats& end) {
-    auto prevIdle = start.idle + start.iowait;
-    auto idle = end.idle + end.iowait;
-    auto prevNonIdle = start.user + start.nice + start.system + start.irq + start.softirq + start.steal;
-    auto nonIdle = end.user + end.nice + end.system + end.irq + end.softirq + end.steal;
+double calculate_CPU_usage(const CPUStats& start, const CPUStats& end) {
+    auto idle_of = [](const CPUStats & s) { return s.idle + s.iowait; };
+    auto busy_of = [](const CPUStats & s) { return s.user + s.nice + s.system + s.irq + s.softirq + s.steal; };
 
-    auto prevTotal = prevIdle + prevNonIdle;
-    auto total = idle + nonIdle;
-
-    auto totald = total - prevTotal;
-    auto idled = idle - prevIdle;
-
-    float cpu_percentage = totald > 0 ? ((totald - idled) / (float)totald) * 100 : 0;
-    return cpu_percentage;
+    // signed: the kernel may step iowait back
+    const auto idle = static_cast<int64_t>(idle_of(end) - idle_of(start));
+    const auto busy = static_cast<int64_t>(busy_of(end) - busy_of(start));
+    const auto total = idle + busy;
+    return total > 0 ? std::clamp(100.0 * static_cast<double>(busy) / static_cast<double>(total), 0.0, 100.0) : 0.0;
 }
 
-static int nproc = 0;
-std::vector<CPUStats> cpu_start_status;
-
-int get_nproc_count() {
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
-    if (count <= 0) {
-        count = std::thread::hardware_concurrency();
+/** Usage since the previous call. Not reentrant, see network_usage(). */
+json::array cpu_usage() {
+    static std::vector<CPUStats> previous;
+    if (previous.empty()) {
+        previous = read_CPU_stats();
+        std::this_thread::sleep_for(std::chrono::seconds(1));
     }
-    return count > 0 ? static_cast<int>(count) : 1;
-}
+    auto current = read_CPU_stats();
 
-std::string cpu_usage() {
-    std::vector<std::string> result;
-
-    if (nproc <= 0) {
-        nproc = get_nproc_count();
-        std::cout << "nproc:::" << nproc << "\n";
+    json::array result;
+    for (size_t i = 0; i < std::min(previous.size(), current.size()); i++) {
+        result.push_back(calculate_CPU_usage(previous[i], current[i]));
     }
-    nproc = nproc > 0 ? nproc : 1;
-    if (cpu_start_status.empty()) {
-        cpu_start_status = read_CPU_stats(nproc);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    }
-
-    std::vector<CPUStats> cpu_stop_status = read_CPU_stats(nproc);
-
-    for (int i=0; i<nproc+1; i++) {
-        if (i < cpu_start_status.size() && i < cpu_stop_status.size()) {
-            result.push_back(std::to_string(calculate_CPU_usage(cpu_start_status[i], cpu_stop_status[i])));
-        }
-    }
-    cpu_start_status = cpu_stop_status;
-
-    return "[" + join(result, ",") + "]";
+    previous = std::move(current);
+    return result;
 }
 
-std::string get_loadavg() {
-    double ld[3];
-    getloadavg(ld, 3);
-    return "[" + std::to_string(ld[0]) + "," + std::to_string(ld[1]) + "," + std::to_string(ld[2]) + "]";
-}
+json::value cpu_report() {
+    double load[3] = {0, 0, 0};
+    getloadavg(load, 3);
 
-std::string cpu_usage_report(std::string & hostname) {
-    auto cpu_data = cpu_usage();
-    auto loadavg = get_loadavg();
-    auto uptime = get_uptime();
-
-    auto data = "{"
-                        "\"cpu\":" + cpu_data + ""
-                        ",\"uptime\":"    + uptime + ""
-                        ",\"loadavg\":"   + loadavg
-                     + "}";
-
-    return inject_common_data("cpu", data);
+    json::object result;
+    result["cpu"] = cpu_usage();
+    result["uptime"] = get_uptime();
+    result["loadavg"] = json::array{load[0], load[1], load[2]};
+    return result;
 }
 
 
-std::string disk_space(std::string & mount_point_str) {
-    std::vector<std::string> result;
-
-    std::vector<std::string> mount_points = split_trim(mount_point_str.empty() ? "/" : mount_point_str, ";");
-
-    for (auto path : mount_points) {
+json::value disk_space(const std::string & mount_point_str) {
+    json::array result;
+    for (const auto & path : split_list(mount_point_str.empty() ? "/" : mount_point_str, ";")) {
         struct statvfs buf;
-        if (statvfs(path.c_str(), &buf) == 0) {
-            auto total = buf.f_blocks * buf.f_frsize;
-            auto free = buf.f_bfree * buf.f_frsize;
-            auto used = total - free;
-            auto usage = total > 0 ? used * 100 / total : 0;   // /proc and alike have no blocks
-
-            result.push_back("{"
-                               "\"mounted\":" "\"" + path + "\""
-                             + ",\"total\":" + std::to_string(total)
-                             + ",\"free\":" + std::to_string(free)
-                             + ",\"usage\":" + std::to_string(usage)
-                             + "}");
+        if (statvfs(path.c_str(), &buf) != 0) {
+            std::cerr << "disk: " << path << ": " << std::strerror(errno) << "\n";
+            continue;
         }
+        const uint64_t total = static_cast<uint64_t>(buf.f_blocks) * buf.f_frsize;
+        const uint64_t free = static_cast<uint64_t>(buf.f_bfree) * buf.f_frsize;
+        const uint64_t usage = total > 0 ? (total - free) * 100 / total : 0;   // /proc and alike have no blocks
+        result.push_back({{"mounted", valid_utf8(path)}, {"total", total}, {"free", free}, {"usage", usage}});
     }
-    return inject_common_data("disk", "[" + join(result, ",") + "]");
+    return result;
 }
 
 
-std::vector<std::pair<std::string, std::string>>
-parse_command_line_ps(const std::string & input, int marker, const std::vector<std::string> & names) {
-    std::istringstream iss(input);
-    std::string part;
-    std::vector<std::string> parts;
-    std::vector<std::string> command_line_parts;
-    std::vector<std::pair<std::string, std::string>> param_values;
+json::value host_details() {
+    Fields data;
+    auto add_lines = [&data](const std::string & text) {
+        for (const auto & line : split(text, "\n")) {
+            auto params = split(line, ":");
+            if (params.size() >= 2) {
+                data.emplace_back(trim(params[0]), trim(params[1]));
+            }
+        }
+    };
+#ifdef __APPLE__
+    data.emplace_back("Operating System", "macOS");
+    add_lines(command_output("sw_vers"));
+    data.emplace_back("Kernel", trim(command_output("uname -a")));
+#else
+    add_lines(command_output("hostnamectl"));
+#endif
+    return as_json_object(data);
+}
 
-    for (int i=0; i<100; i++) {
-        if (iss >> part) {
-            if (i < marker) {
-                auto value = part;
-                param_values.push_back(std::pair<std::string, std::string>(names[i], part));
+json::value tcp_sockets() {
+    json::array result;
+#ifdef __APPLE__
+    const std::vector<std::string> names{"Proto", "Recv-Q", "Send-Q", "Local Address", "Foreign Address", "State"};
+    const auto lines = split(command_output("netstat -anp tcp"), "\n");
+    const size_t first_line = 2;
+#else
+    const std::vector<std::string> names{"State", "Recv-Q", "Send-Q", "Local:Address:Port", "Peer:Address:Port",
+                                         "Process", "Unknown1", "Unknown2m", "Unknown3"};
+    auto text = command_output("ss -tlnp");
+    boost::replace_all(text, " Address", ":Address");
+    const auto lines = split(text, "\n");
+    const size_t first_line = 0;    // the backend expects the header line as the first row
+#endif
+    for (size_t n = first_line; n < lines.size(); n++) {
+        const auto values = split_list(lines[n], " ");
+        Fields data;
+        for (size_t i = 0; i < std::min(values.size(), names.size()); i++) {
+            data.emplace_back(names[i], values[i]);
+        }
+        if (data.size() >= 5) {
+            result.push_back(as_json_object(data));
+        }
+    }
+    return fit_packet(std::move(result), "tcp");
+}
 
-            } else {
-                command_line_parts.push_back(part);
+json::value docker_containers() {
+    const std::vector<std::string> names{"CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"};
+    const auto lines = split(command_output("docker ps --no-trunc -a"), "\n");
+
+    // Columns are as wide as their longest value, so they are found by the header.
+    std::vector<size_t> starts;
+    for (const auto & name : names) {
+        const auto position = lines[0].find(name);
+        if (position == std::string::npos) {
+            throw std::runtime_error("unexpected header of 'docker ps': " + lines[0]);
+        }
+        starts.push_back(position);
+    }
+
+    json::array result;
+    for (size_t n = 1; n < lines.size(); n++) {
+        const auto & line = lines[n];
+        if (line.empty()) {
+            continue;
+        }
+        Fields data;
+        for (size_t i = 0; i < names.size(); i++) {
+            const auto end = i + 1 < starts.size() ? starts[i + 1] : line.size();
+            const auto value = starts[i] < line.size() ? trim(line.substr(starts[i], end - starts[i])) : "";
+            data.emplace_back(i == 0 ? "CONTAINER_ID" : names[i], value);
+        }
+        result.push_back(as_json_object(data));
+    }
+    return fit_packet(std::move(result), "docker");
+}
+
+/** Processes, the heaviest first. An empty filter means all of them, with the header line. */
+json::value processes(const std::string & filter) {
+    const std::vector<std::string> names{"PCPU", "PMEM", "PID", "PPID", "USER", "ELAPSED", "COMMAND"};
+    const std::string ps = "ps -eo pcpu,pmem,pid,ppid,user,etime,command";
+    const auto text = filter.empty() ? command_output(ps) : run_command(ps + " | grep " + filter).output;
+
+    std::vector<std::pair<double, json::object>> rows;
+    for (const auto & line : split(text, "\n")) {
+        const auto values = split_list(line, " \t");
+        if (values.size() < names.size()) {
+            continue;
+        }
+        const auto last = names.size() - 1;
+        Fields data;
+        for (size_t i = 0; i < last; i++) {
+            data.emplace_back(names[i], values[i]);
+        }
+        const std::vector<std::string> command(values.begin() + static_cast<std::ptrdiff_t>(last), values.end());
+        data.emplace_back(names[last], truncate_utf8(join(command, " "), MAX_COMMAND_BYTES));
+
+        double weight = std::max(atof(values[0].c_str()), atof(values[1].c_str()));
+        if (filter.empty() && rows.empty()) {
+            weight = 1e9;   // the header line stays first
+        }
+        rows.emplace_back(weight, as_json_object(data));
+    }
+    std::stable_sort(rows.begin(), rows.end(),
+                     [](const auto & a, const auto & b) { return a.first > b.first; });
+
+    json::array result;
+    for (auto & row : rows) {
+        result.push_back(std::move(row.second));
+    }
+    return fit_packet(std::move(result), filter.empty() ? "ps" : filter);
+}
+
+json::value disk_free(const std::string & mount_point_str) {
+    const auto lines = split(command_output("df -l"), "\n");
+    auto header = lines[0];
+    boost::replace_all(header, "Mounted on", "Mounted_on");
+    const auto names = split_list(header, " ");
+    const auto mount_points = split_list(mount_point_str, ";");   // empty means every disk
+
+    json::array result;
+    for (size_t n = 1; n < lines.size(); n++) {
+        auto values = split_list(lines[n], " ");
+        if (values.size() < names.size()) {
+            continue;
+        }
+        // The mount point is the last column (6th on Linux, 9th on macOS) and may contain blanks.
+        const auto last = names.size() - 1;
+        values[last] = join(std::vector<std::string>(values.begin() + static_cast<std::ptrdiff_t>(last), values.end()), " ");
+        if (!mount_points.empty()
+            && std::find(mount_points.begin(), mount_points.end(), values[last]) == mount_points.end()) {
+            continue;
+        }
+        Fields data;
+        for (size_t i = 0; i < names.size(); i++) {
+            data.emplace_back(names[i], values[i]);
+        }
+        result.push_back(as_json_object(data));
+    }
+    return fit_packet(std::move(result), "df");
+}
+
+json::value current_date() {
+    const auto milliseconds = time_current_milliseconds();
+    const auto now = static_cast<time_t>(milliseconds / 1000);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char date[64], zone[64], offset[16], fraction[8];
+    std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
+    std::strftime(zone, sizeof(zone), "%Z", &local);
+    std::strftime(offset, sizeof(offset), "%z", &local);   // +0200
+    std::snprintf(fraction, sizeof(fraction), ".%03d0", static_cast<int>(milliseconds % 1000));
+    std::string offset_text = offset;
+    if (offset_text.size() == 5) {
+        offset_text.insert(3, ":");
+    }
+    return json::value(std::string(date) + fraction + " " + zone + " " + offset_text);
+}
+
+/** Whether the TCP port accepts connections. */
+bool is_port_open(const std::string & host, const std::string & port, std::chrono::milliseconds timeout) {
+    boost::asio::io_context ioc;
+    boost::asio::ip::tcp::resolver resolver(ioc);
+    boost::asio::ip::tcp::socket socket(ioc);
+    bool connected = false;
+    resolver.async_resolve(host, port, [&](boost::system::error_code ec, auto endpoints) {
+        if (ec) return;
+        boost::asio::async_connect(socket, endpoints, [&](boost::system::error_code connect_ec, const auto &) {
+            connected = !connect_ec;
+        });
+    });
+    ioc.run_for(timeout);
+    return connected;
+}
+
+json::value iftop_usage(const std::string & filename) {
+    std::ifstream file(filename);
+    if (!file.is_open()) {
+        throw std::runtime_error("cannot open " + filename + ", is iftop-report.sh running?");
+    }
+
+    const std::vector<std::string> tx_names{"-", "-", "IP", "TXRX", "2sec", "10sec", "40sec", "cumulative"};
+    const std::vector<std::string> rx_names{"-", "IP", "TXRX", "2sec", "10sec", "40sec", "cumulative"};
+    const std::vector<std::string> total_names{"2sec", "10sec", "40sec"};
+
+    auto unpack = [](const std::vector<std::string> & values, const std::vector<std::string> & names,
+                     const std::string & direction) {
+        json::array items;
+        for (size_t i = 0; i < std::min(values.size(), names.size()); i++) {
+            if (names[i] != "-") {
+                items.push_back(as_json_object({{names[i], names[i] == "TXRX" ? direction : values[i]}}));
+            }
+        }
+        return items;
+    };
+
+    json::array result;
+    int section = 0;
+    bool is_tx = true;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.size() > 2 && line[0] == '=') {
+            break;
+        }
+        if (line.size() > 2 && line[0] == '-') {
+            section++;
+            continue;
+        }
+        if (section == 1) {
+            result.push_back(is_tx ? unpack(split(line, " "), tx_names, "TX")
+                                   : unpack(split(line, " "), rx_names, "RX"));
+            is_tx = !is_tx;
+        } else if (section >= 2) {
+            const auto parts = split(line, ":");
+            if (parts.size() > 1) {
+                json::object total;
+                total[valid_utf8(trim(parts[0]))] = unpack(split(parts[1], " "), total_names, "");
+                result.push_back(std::move(total));
             }
         }
     }
-    if (!command_line_parts.empty()) {
-        auto cmd = truncate_utf8(join(command_line_parts, " "), MAX_COMMAND_BYTES);
-        param_values.push_back(std::pair<std::string, std::string>(names[marker], cmd));
-    }
-
-    return param_values;
-}
-
-std::vector<std::pair<std::string, int>>
-command_line_blanks_posit(const std::string & input,
-                          const std::vector<std::string> & names) {
-    std::vector<std::pair<std::string, int>> result;
-
-    for (auto name : names) {
-        int idx = input.find(name);
-        result.push_back(std::pair<std::string, int>(name, idx));
-    }
-    return result;
-}
-
-std::vector<std::pair<std::string, std::string>>
-command_line_blanks_posit_parse(const std::string & input, std::vector<std::pair<std::string, int>> & names) {
-    std::vector<std::pair<std::string, std::string>> result;
-
-    std::string param_name = "";
-    int start = -1;
-
-    for (auto item : names) {
-        auto name = item.first;
-        int idx = item.second;
-        if (start != -1) {
-            auto value = trim(input.substr (start, idx - start));
-            result.push_back(std::pair<std::string, std::string>(param_name, value));
-            param_name = name;
-            start = idx;
-            continue;
-        }
-        start = idx;
-        param_name = name;
-    }
-    result.push_back(std::pair<std::string, std::string>(param_name, input.substr (start, input.size())));
-    return result;
-}
-
-std::vector<std::string> file_as_lines(std::string & filename) {
-    std::vector<std::string> result;
-
-    std::ifstream file(filename);
-    if (!file.is_open()) {
-        return result;
-    }
-    std::string line;
-    while (std::getline(file, line)) {
-        result.push_back(line);
-    }
-
-    file.close();
-    return result;
-}
-
-void kill_process(int current_pid) {
-    auto command = "kill -9 " + std::to_string(current_pid);
-    auto ps_info = exec_command(command.c_str());
+    return fit_packet(std::move(result), "iftop");
 }
 
 // [AI-NEW] TCP session: async write queue + disconnect detection via read loop.
@@ -925,40 +1069,102 @@ private:
 };
 
 
+struct ActionSpec {
+    std::string name;
+    unsigned period_sec;
+    std::string params;     // the text in [...]
+};
+
+/** Parses "cpu:5,df:120[/;/data],hostinfo". Runs before daemonize(), while stderr is still open. */
+std::vector<ActionSpec> parse_actions(const std::string & text, unsigned default_period_sec) {
+    static const std::set<std::string> known{
+        "disk", "docker", "ps", "df", "tcp", "net", "memory", "hostinfo", "iftop",
+        "host", "date", "python", "xtest", "cpu", "dailyreport"};
+
+    std::vector<ActionSpec> result;
+    for (auto item : split_list(text, ",")) {
+        ActionSpec spec{"", default_period_sec, ""};
+
+        // brackets first: their content may have colons of its own
+        const auto open = item.find('[');
+        if (open != std::string::npos) {
+            const auto close = item.find(']', open);
+            spec.params = item.substr(open + 1, close == std::string::npos ? close : close - open - 1);
+            item.resize(open);
+        }
+        const auto colon = item.find(':');
+        spec.name = trim(item.substr(0, colon));
+        if (colon != std::string::npos) {
+            spec.period_sec = static_cast<unsigned>(std::max(atoi(item.c_str() + colon + 1), 0));
+        }
+        spec.period_sec = std::max(spec.period_sec, 1u);
+
+        if (spec.name == "xtext") {     // an old misspelling
+            spec.name = "xtest";
+        }
+        if (spec.name == "kill_cpu" || spec.name == "kill_mem") {
+            std::cerr << "ERROR: '" << spec.name << "' is disabled: it is not implemented safely yet, "
+                      << "no process will be killed. Other actions continue.\n";
+            continue;
+        }
+        if (known.count(spec.name) == 0) {
+            std::cerr << "ERROR: unknown action '" << spec.name << "' is ignored.\n";
+            continue;
+        }
+        if (std::any_of(result.begin(), result.end(), [&](const auto & s) { return s.name == spec.name; })) {
+            std::cerr << "ERROR: action '" << spec.name << "' is repeated, only the first one is used.\n";
+            continue;
+        }
+        result.push_back(std::move(spec));
+    }
+    return result;
+}
+
+/**
+ * Every metric has its own timer on the io_context and is collected in a worker thread, so a slow
+ * command delays neither the other metrics nor the sending. The timer is armed again only after the
+ * metric has been collected: one metric never runs twice at the same time.
+ * The socket is used only from the io_context thread.
+ */
 class Agent {
 private:
+    using clock = std::chrono::steady_clock;
+
+    struct Metric {
+        std::string name;
+        std::chrono::seconds period;
+        std::function<json::value()> collect;
+        boost::asio::steady_timer timer;
+        clock::time_point next;
+    };
+
+    boost::asio::io_context & ioc_;
     boost::asio::ip::udp::endpoint endpoint_;
     boost::asio::ip::udp::socket socket_;
-    boost::asio::system_timer timer_;
-    unsigned timeout_;
-    bool print_sent_message_;
-    std::string params_;
     std::string slack_app_url_;
+    bool print_sent_message_;
     TcpServer* tcp_server_;  // [AI-NEW] optional TCP server; nullptr = TCP disabled
-
-    std::string message_;
-    boost::unordered_map<std::string, uint64_t> times_;
-    boost::unordered_map<std::string, uint64_t> timeouts_;
-    boost::unordered_map<std::string, std::string> extra_params_;
+    std::vector<std::unique_ptr<Metric>> metrics_;
 
 #ifdef USESSL
-    SlackStatusSender *  slackPost = nullptr;
-#endif
+    std::mutex slack_mutex_;    // workers share the sender and the debounce map
+    std::unique_ptr<SlackStatusSender> slack_;
     std::unordered_map<std::string, std::time_t> message_sent_map_;
+#endif
+    boost::asio::thread_pool workers_{2};   // last member: stops before the rest is destroyed
 
 public:
     Agent(boost::asio::io_context& ioc,
-                           unsigned timeout_sec,
-                           const boost::asio::ip::address& multicast_address,
-                           short unsigned port,
-                           const std::string & params,
-                           const std::string & slack_app_url,
-                           bool print_sent_message,
-                           TcpServer* tcp_server = nullptr)  // [AI-NEW]
-            : endpoint_{multicast_address, port}
+          const boost::asio::ip::address& multicast_address,
+          short unsigned port,
+          const std::vector<ActionSpec> & actions,
+          const std::string & iftop_file,
+          const std::string & slack_app_url,
+          bool print_sent_message,
+          TcpServer* tcp_server = nullptr)  // [AI-NEW]
+            : ioc_(ioc)
+            , endpoint_{multicast_address, port}
             , socket_{ioc, endpoint_.protocol()}
-            , timer_(ioc)
-            , timeout_{timeout_sec}
             , slack_app_url_{slack_app_url}
             , print_sent_message_{print_sent_message}
             , tcp_server_{tcp_server} {  // [AI-NEW]
@@ -971,582 +1177,152 @@ public:
             std::cerr << "Cannot enlarge UDP send buffer: " << buffer_ec.message() << "\n";
         }
 #endif
-        if (params.find("--actions=") != std::string::npos) {
-            params_ = params.substr(strlen("--actions="), 1000);
-        }
         std::cout << "Version: " << VERSION << "\n";
         std::cout << "Statistics endpoint: " << multicast_address << ":" << port << "\n";
         std::cout << "Requested statistics:\n";
-
-        for (auto & name_str: split_trim(params_, ",")) {
-            auto param_val = split_trim(name_str, ":");
-            std::string name;
-            auto param_printed = false;
-            if (param_val.size() == 2) {
-                name = param_val[0];
-                uint64_t value = param_val.size() > 1 ? atoi(param_val[1].c_str()) : timeout_;
-                timeouts_[name] = value;
-                times_[name] = 0;
-                auto separator = name.size() > strlen("disk") ? "\t" : "\t\t";
-                std::cout << "  " << name << ":" << separator << value << " seconds";
-                param_printed = true;
-            }
-            if (name_str.find("[") != std::string::npos && name_str.find("]") != std::string::npos) {
-                auto pozit = name_str.find("[");
-                auto extra_params = name_str.substr(pozit + 1, name_str.size() - pozit -2);
-                if (name.empty()) {
-                    name = name_str.substr(0, pozit);
-                }
-                extra_params_[name] = extra_params;
-                if (! param_printed) {
-                    auto separator = name.size() > strlen("disk") ? "\t" : "\t\t";
-                    auto comment = name == "dailyreport" ? "\t\t" : " seconds (default)";
-                    std::cout << "  " << name << ":" << separator << timeout_ << comment;
-                }
-                std::cout << "\t[" << extra_params << "]";
+        for (const auto & action : actions) {
+            std::cout << "  " << action.name << ": " << action.period_sec << " seconds";
+            if (!action.params.empty()) {
+                std::cout << "\t[" << action.params << "]";
             }
             std::cout << "\n";
         }
+        std::cout << std::flush;
 
-        send_message_and_next(compose_message("start"));
-    }
+        // The first packet tells the backend at once that the host is up.
+        send_message(inject_common_data("cpu", cpu_report()));
 
-    bool need_debounce_message(std::string & message, int interval) {
-        if (message_sent_map_.find(message) != message_sent_map_.end()) {
-            time_t now =  std::time(nullptr);
-            time_t lastSent = message_sent_map_[message];
-            auto real_interval = interval == -1 ? DEBOUNCE_TIME_SEC : interval;
-            if (now - lastSent < real_interval) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void register_message(std:: string & message) {
-        message_sent_map_[message] = std::time(nullptr);
-    }
-
-#ifdef USESSL
-    void send_message(SlackStatusSender * sender, std::string & message) {
-        send_message(sender, message, -1);
-    }
-
-    void send_message(SlackStatusSender * sender, std::string & message, int interval) {
-        if (!need_debounce_message(message, interval)) {
-            sender->send(message);
-            register_message(message);
+        for (const auto & action : actions) {
+            const bool is_report = action.name == "dailyreport";
+            metrics_.push_back(std::make_unique<Metric>(Metric{
+                action.name,
+                std::chrono::seconds(is_report ? 60 : action.period_sec),
+                make_collector(action, iftop_file),
+                boost::asio::steady_timer(ioc_),
+                clock::now() + std::chrono::seconds(1)}));
+            schedule(*metrics_.back());
         }
     }
 
-    SlackStatusSender * getSlackInfraChannel() {
-        if (slackPost == nullptr) {
-            slackPost = new SlackStatusSender("hooks.slack.com", slack_app_url_);
-        }
-        return slackPost;
-    }
-#endif
-    std::vector<std::string>
-    process_lines(const std::vector<std::string> & lines, const std::vector<std::string> & names) {
-        std::vector<std::string> result;
-        auto idxs = command_line_blanks_posit(lines.at(0), names);
-        for (ulong n = 1; n < lines.size(); n++) {
-            auto & line = lines.at(n);
-            if (!line.empty()) {
-                auto data = command_line_blanks_posit_parse(line, idxs);
-                result.emplace_back(as_json_string(data));
-            }
-        }
-        return result;
+    ~Agent() {
+        stopping = true;
+        workers_.stop();
+        workers_.join();
     }
 
-    std::vector<std::string>
-    process_lines_by_blank(const std::vector<std::string> & lines, const std::vector<std::string> & names) {
-        std::vector<std::string> result;
-
-        for (const auto & line : lines) {
-            if (!line.empty()) {
-                auto values = split_trim(line, " ");
-                std::vector<std::pair<std::string, std::string>> data;
-                if (values.size() > names.size()) {
-                    data.emplace_back(std::pair<std::string, std::string>("ERROR", line));
-                    continue;
-                }
-                for (auto i = 0; i < values.size(); i++) {
-                    auto value = values[i];
-                    auto name = i < names.size() ? names[i] : "";
-                    data.emplace_back(std::pair<std::string, std::string>(name, value));
-                }
-                result.push_back(as_json_string(data));
-            }
-        }
-        return result;
+private:
+    std::function<json::value()> make_collector(const ActionSpec & action, const std::string & iftop_file) {
+        const auto & name = action.name;
+        const auto params = action.params;
+        if (name == "cpu")          return cpu_report;
+        if (name == "net")          return network_usage;
+        if (name == "memory")       return get_memory_info;
+        if (name == "disk")         return [params] { return disk_space(params); };
+        if (name == "df")           return [params] { return disk_free(params); };
+        if (name == "hostinfo")     return host_details;
+        if (name == "tcp")          return tcp_sockets;
+        if (name == "docker")       return docker_containers;
+        if (name == "date")         return current_date;
+        if (name == "ps")           return [] { return processes(""); };
+        if (name == "python")       return [] { return processes("python"); };
+        if (name == "xtest")        return [] { return processes("XTEST"); };
+        if (name == "iftop")        return [iftop_file] { return iftop_usage(iftop_file); };
+        if (name == "host")         return [this, params] { return check_hosts(params); };
+        if (name == "dailyreport")  return [this, params] { return daily_report(params); };
+        throw std::logic_error("no collector for " + name);
     }
 
-    std::string unpack_iftop_line( std::vector<std::string> & params,
-                                   std::vector<std::string> & names,
-                                   std::string direction) {
-        std::vector<std::string> tmp;
-        for (auto i=0; i< params.size(); i++) {
-
-            if(i >= names.size()) {
-                break;
+    void schedule(Metric & metric) {
+        metric.timer.expires_at(metric.next);
+        metric.timer.async_wait([this, &metric](const boost::system::error_code & ec) {
+            if (!ec) {
+                boost::asio::post(workers_, [this, &metric] { collect(metric); });
             }
-            auto & value = params[i];
-            auto & name = names[i];
-            if (name == "-") {
-                continue;
-            }
-            if (name == "TXRX") {
-                value = direction;
-            }
-
-            tmp.push_back("{\"" + name + "\":\"" + value + "\"}");
-        }
-        return join(tmp, ",");
+        });
     }
 
-    std::string iftop_usage() {
-        std::string filename = "iftop-result.txt";
-
-        std::vector<std::string> result;
-        std::vector<std::string> tx_names{"-", "-", "IP", "TXRX", "2sec", "10sec", "40sec", "cumulative"};
-        std::vector<std::string> rx_names{"-", "IP", "TXRX", "2sec", "10sec", "40sec", "cumulative"};
-        std::vector<std::string> total_names{"2sec", "10sec", "40sec"};
-
-        auto started = 0;
-        bool first_parsed_line = true;
-
-        for (auto line: file_as_lines(filename)) {
-            if(line.size() > 2  && line[0] == '=') {
-                break;
+    /** Worker thread. A failed metric is logged and skipped, never sent as a broken packet. */
+    void collect(Metric & metric) {
+        std::string message;
+        try {
+            auto data = metric.collect();
+            if (!data.is_null()) {
+                message = inject_common_data(metric.name, std::move(data));
             }
-            if(line.size() > 2  && line[0] == '-') {
-                started += 1;
-                continue;
+        } catch (const std::exception & e) {
+            if (!stopping) {
+                std::cerr << metric.name + ": " + e.what() + "\n";
             }
-            if (started == 0) {
-                continue;
-            }
-            std::vector<std::string> params = split(line, " ");
-            std::string item;
-            if (started == 1) {
-                auto item_regular = first_parsed_line
-                        ? unpack_iftop_line(params, tx_names, std::string("TX"))
-                        : unpack_iftop_line(params, rx_names, std::string("RX"));
-                first_parsed_line = !first_parsed_line;
-                item = "[" + item_regular + "]";
-            }
-            if (started >= 2) {
-                std::vector<std::string> base_params = split(line, ":");
-                if (base_params.size() > 1) {
-                    params = split(base_params[1], " ");
-                    auto item_total = unpack_iftop_line(params, total_names, std::string(""));
-                    item = "{\"" + trim(base_params[0]) + "\":[" + item_total + "]}";
-                }
-            }
-            result.push_back(item);
         }
-        return inject_common_data("iftop", "[" + join(result, ",") + "]");
+        boost::asio::post(ioc_, [this, &metric, message = std::move(message)] {
+            if (!message.empty()) {
+                send_message(message);
+            }
+            metric.next = std::max(metric.next + metric.period, clock::now());
+            schedule(metric);
+        });
     }
 
-    std::string compose_message(std::string message_type) {
-        auto hostname = get_hostname();
-        std::string action = message_type;
-        const char * command = nullptr;
-
-        times_[message_type] = time_current_seconds();
-
-        if (message_type == "start") {
-            return cpu_usage_report(hostname);
-        }
-        if (message_type == "cpu" ) {
-            return cpu_usage_report(hostname);
-        }
-        if (message_type == "iftop") {
-            return iftop_usage();
-        }
-        if (message_type == "net" ) {
-            return network_usage_report(hostname);
-        }
-        if (message_type == "memory" ) {
-            return memory_report(hostname);
-        }
-        if (message_type == "disk") {
-            return disk_space(extra_params_[message_type]);
-        }
-        if (message_type == "hostinfo") {
-#ifdef __APPLE__
-            auto sw_info = exec_command("sw_vers");
-            auto uname_info = exec_command("uname -a");
-            std::vector<std::pair<std::string, std::string>> data;
-            data.emplace_back(std::pair<std::string, std::string>("Operating System", "macOS"));
-            for (const auto & line : split(sw_info, "\n")) {
-                if (!line.empty()) {
-                    auto params = split(line, ":");
-                    if (params.size() >= 2) {
-                        auto name = trim(params[0]);
-                        auto value = trim(params[1]);
-                        data.emplace_back(std::pair<std::string, std::string>(name, value));
-                    }
-                }
-            }
-            if (!uname_info.empty()) {
-                data.emplace_back(std::pair<std::string, std::string>("Kernel", trim(uname_info)));
-            }
-            auto result = as_json_string(data);
-            return inject_common_data(action, result);
-#else
-            auto host_info = exec_command("hostnamectl");
-            std::vector<std::pair<std::string, std::string>> data;
-            if (!host_info.empty()) {
-                for (const auto & line : split(host_info, "\n")) {
-                    if (!line.empty()) {
-                        auto params = split(line, ":");
-                        if (params.size() >= 2) {
-                            auto name = trim(params[0]);
-                            auto value = trim(params[1]);
-                            data.emplace_back(std::pair<std::string, std::string>(name, value));
-                        }
-                    }
-                }
-                auto result = as_json_string(data);
-                return inject_common_data(action, result);
-            }
-#endif
-        }
-        if (message_type == "tcp") {
-#ifdef __APPLE__
-            auto posts_info = exec_command("netstat -anp tcp");
-            if (!posts_info.empty()) {
-                std::vector<std::string> res;
-                const auto lines = split(posts_info, "\n");
-                std::vector<std::string> result;
-                for (size_t idx = 2; idx < lines.size(); idx++) {
-                    const auto & line = lines[idx];
-                    if (line.empty()) continue;
-                    auto values = split_trim(line, " ");
-                    if (values.size() >= 6) {
-                        std::vector<std::pair<std::string, std::string>> entry;
-                        entry.emplace_back("Proto", values[0]);
-                        entry.emplace_back("Recv-Q", values[1]);
-                        entry.emplace_back("Send-Q", values[2]);
-                        entry.emplace_back("Local Address", values[3]);
-                        entry.emplace_back("Foreign Address", values[4]);
-                        entry.emplace_back("State", values[5]);
-                        result.push_back(as_json_string(entry));
-                    }
-                }
-                return inject_common_data(action, rows_as_json_array(result, action));
-            }
-#else
-            auto posts_info = exec_command("ss  -tlnp"); // TCP ... UDP - -tulnp
-            if (!posts_info.empty()) {
-                std::vector<std::string> res;
-                boost::replace_all(posts_info, " Address", ":Address");
-                const auto names = split("State,Recv-Q,Send-Q,Local:Address:Port,Peer:Address:Port,Process,Unknown1,Unknown2m,Unknown3", ",");
-                const auto lines = split(posts_info, "\n");
-
-                auto result = process_lines_by_blank(lines, names);
-                return inject_common_data(action, rows_as_json_array(result, action));
-            }
-#endif
-        }
-        if (message_type == "docker") {
-            auto docker_info = exec_command("docker ps --no-trunc -a");
-            if (!docker_info.empty()) {
-                std::vector<std::string> res;
-                boost::replace_all(docker_info, "CONTAINER ID", "CONTAINER_ID");
-                const auto names = split("CONTAINER_ID,IMAGE,COMMAND,CREATED,STATUS,PORTS,NAMES", ",");
-                const auto lines = split(docker_info, "\n");
-
-                auto result = process_lines(lines, names);
-                return inject_common_data(action, "[" + join(result, ",") + "]");
-            }
-        }
-        if (message_type == "iostat") {
-            // TBD
-        }
-        if (message_type == "ioping") {
-            // TBD - used together with 'df'
-        }
-        if (message_type == "date") {
-            std::vector<std::string> result;
-            std::vector<std::pair<std::string, std::string>> date_status;
-
-            std::string mount_point_str = extra_params_[message_type];
-            std::vector<std::string> hosts = split_trim(mount_point_str, ";");
-#ifdef __APPLE__
-            auto const cmd = "date +'%Y-%m-%d %H:%M:%S %Z %z'";
-#else
-            auto const cmd = "date +'%Y-%m-%d %H:%M:%S.%4N %Z %:z'";
-#endif
-            auto resp = exec_command(cmd);
-            resp.pop_back();   // remove \n
-            return inject_common_data(action, "\"" + resp + "\"");
-        }
-        if (message_type == "host") {
-            std::vector<std::string> result;
-            std::vector<std::pair<std::string, std::string>> host_status;
-
-            std::string mount_point_str = extra_params_[message_type];
-            std::vector<std::string> hosts = split_trim(mount_point_str, ";");
-            for (auto const & host : hosts) {
-                auto const cmd = "netcat -zvw1 " + host + " 22 2>&1";
-                auto host_resp = exec_command(cmd.c_str());
-                std::string status = "OK";
-#ifdef USESSL
-                if (host_resp.find("succeeded") == std::string::npos) {
-                    auto message = ":fire: :fire: :fire: *ERROR* HOST " + host + " *DOWN*";
-                    send_message(getSlackInfraChannel(), message);
-                    status = "ERROR";
-                }
-#endif
-                host_status.push_back(std::pair<std::string, std::string>(host, status));
-            }
-            result.push_back(as_json_string(host_status));
-            auto rs = result.empty() ? "" : join(result, ",");
-            return inject_common_data(action, "[" + rs + "]");
-        }
-        if (message_type == "python") {
-            command = "ps -eo pcpu,pmem,pid,ppid,user,etime,command | grep python";
-            action = "python";
-            message_type = "_ps";
-        }
-        if (message_type == "xtest") {
-            command = "ps -eo pcpu,pmem,pid,ppid,user,etime,command | grep XTEST";
-            action = "xtest";
-            message_type = "_ps";
-        }
-        if (message_type == "ps") {
-            command = "ps -eo pcpu,pmem,pid,ppid,user,etime,command";
-            action = "ps";
-            message_type = "_ps";
-        }
-        if (message_type == "_ps") {
-            auto ps_info = exec_command(command);
-            const auto names = split("PCPU,PMEM,PID,PPID,USER,ELAPSED,COMMAND", ",");
-            const auto lines = split(ps_info, "\n");
-
-            auto current_pid = -1;
-            std::vector<std::pair<double, std::string>> rows;   // weight, json
-            for (ulong n = 0; n < lines.size(); n++) {
-                auto & line = lines.at(n);
-                if (!line.empty()) {
-                    auto data = parse_command_line_ps(line, 6, names);
-                    double weight = 0;
-                    for (const auto & p : data) {
-                        if (p.first == "PCPU" || p.first == "PMEM") {
-                            weight = std::max(weight, atof(p.second.c_str()));
-                        }
-                    }
-                    if (action == "ps" && n == 0) {
-                        weight = 1e9;   // the header line stays first
-                    }
-                    rows.emplace_back(weight, as_json_string(data));
-                    if (action == "kill_cpu" || action == "kill_mem") {
-                        for (auto &p: data) {
-                            if (p.first == "PID") {
-                                current_pid = atoi(p.second.c_str());
-                                break;
-                            }
-                        }
-                    }
-                    if (action == "kill_cpu") {
-                        auto max_cpu_bound = atoi(extra_params_["kill_cpu"].c_str());
-                        if (max_cpu_bound > 1) { // minimal value just for avoiding error stopped
-                            for (auto &p: data) {
-                                if (p.first == "PCPU") {
-                                    auto cpu_usage = atoi(p.second.c_str());
-                                    if (cpu_usage > max_cpu_bound) {
-                                        kill_process(current_pid);
-                                        auto message =
-                                                ":fire: *Attention* Python Process [" + std::to_string(current_pid)
-                                                + "] was kill because CPU " + std::to_string(cpu_usage)
-                                                + "% exceed the limit " + std::to_string(max_cpu_bound) +
-                                                "%; Process info: " + line;
-#ifdef USESSL
-                                        send_message(getSlackInfraChannel(), message);
-#endif
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (action == "kill_mem") {
-                        auto max_mem_bound = atoi(extra_params_["kill_mem"].c_str());
-                        if (max_mem_bound > 1) {
-                            for (auto &p: data) {
-                                if (p.first == "PMEM") {
-                                    auto mem_usage = atoi(p.second.c_str());
-                                    if (mem_usage > max_mem_bound) {
-                                        kill_process(current_pid);
-                                        auto message =
-                                                ":fire: *Attention* Python Process [" + std::to_string(current_pid)
-                                                + "] was kill because MEMORY usage " + std::to_string(mem_usage)
-                                                + "% exceed the limit " + std::to_string(max_mem_bound) +
-                                                "%; Process info: " + line;
-#ifdef USESSL
-                                        send_message(getSlackInfraChannel(), message);
-#endif
-
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                }
-            }
-
-            // The heaviest processes go first: they must survive if the packet overflows.
-            std::stable_sort(rows.begin(), rows.end(),
-                             [](const auto & a, const auto & b) { return a.first > b.first; });
-            std::vector<std::string> result;
-            result.reserve(rows.size());
-            for (auto & row : rows) {
-                result.push_back(std::move(row.second));
-            }
-            return inject_common_data(action, rows_as_json_array(result, action));
-        }
-        if (message_type == "df") {
-            auto df_info = exec_command("df -l");
-            const auto lines = split(df_info, "\n");
-            auto header_line = lines.at(0);
-            boost::replace_all(header_line, "Mounted on", "Mounted_on");
-            auto names = split_trim(header_line, " ");
-            std::string mount_point_str = extra_params_[message_type];
-            std::vector<std::string> mount_points;   // empty means every disk
-            if (!mount_point_str.empty()) {
-                mount_points = split_trim(mount_point_str, ";");
-            }
-
-            std::vector<std::string> result;
-            for (ulong i=1; i<lines.size(); i++) {
-                if (lines.at(i).empty()) {
-                    break;
-                }
-
-                std::vector<std::pair<std::string, std::string>> data;
-                auto values = split_trim(lines.at(i), " ");
-                if (values.size() < names.size()) {
-                    continue;
-                }
-                // The mount point is the last column (6th on Linux, 9th on macOS) and may contain blanks.
-                const auto last = names.size() - 1;
-                values[last] = join(std::vector<std::string>(values.begin() + last, values.end()), " ");
-                if (!mount_points.empty()) {
-                    auto & mount_point = values[last];
-                    if (count(mount_points.begin(), mount_points.end(), mount_point) <= 0) {
-                        continue;   // skip this disk
-                    }
-                }
-                for (ulong j=0; j<names.size(); j++) {
-                    data.push_back(std::pair<std::string, std::string>(names[j], values[j]));
-                }
-                result.push_back(as_json_string(data));
-            }
-            return inject_common_data(action, "[" + join(result, ",") + "]");
-        }
-        return "INVALID MODE: " + message_type;
-    }
-
-    void send_message(std::string message) {
+    void send_message(const std::string & message) {
         if (print_sent_message_) {
-            std::cout << message << "\n\n";
+            std::cout << message << "\n\n" << std::flush;
         }
-        send_udp(message);
-        if (tcp_server_) tcp_server_->broadcast(message);  // [AI-NEW]
-    }
-
-    void send_message_and_next(std::string message) {
-        std::cout << "start sending data....\n";
-        if (print_sent_message_) {
-            std::cout << message << "\n\n";
-        }
-        send_udp(message);
-        if (tcp_server_) tcp_server_->broadcast(message);  // [AI-NEW]
-        // Scheduled even if the first packet failed: the network may come up later.
-        timer_.expires_after(std::chrono::seconds{timeout_});
-        timer_.async_wait([this](const boost::system::error_code &ec) { handle_timeout(ec); });
-    }
-
-    // Synchronous on purpose: handle_timeout() never returns to the io_context, so the
-    // completion of an async send would never run and its error would never be seen.
-    void send_udp(const std::string & message) {
         boost::system::error_code ec;
         socket_.send_to(boost::asio::buffer(message), endpoint_, 0, ec);
         if (ec) {
             std::cerr << "UDP send error (" << message.size() << " bytes): " << ec.message() << "\n";
         }
+        if (tcp_server_) tcp_server_->broadcast(message);  // [AI-NEW]
     }
 
-    bool need_start(std::string action, uint64_t current_time) {
-        if (timeouts_.find(action) != timeouts_.end()) {
-            auto last_started = times_[action];
-            auto timeout = timeouts_[action];
-            return last_started == 0 || last_started + timeout  < current_time;
-        }
-        return false;
-    }
-
-    void check_send_daily_report() {
-        std::string message = "dailyreport";
-        if (extra_params_.find(message) != extra_params_.end()) {
-            std::string dailyreport_str = extra_params_[message];
-            std::vector<std::string> timeparts = split_trim(dailyreport_str, "-");
-            int hour =  8;
-            int min =  0;
-            if (timeparts.size() == 2) {
-                try {
-                    hour = atoi(timeparts[0].c_str());
-                    min  = atoi(timeparts[1].c_str());
-                }
-                catch (const std::exception &e) {
-                }
-
-                std::time_t current_time = std::time(nullptr);
-                std::tm *utc_time = std::gmtime(&current_time);
-
-                if (utc_time->tm_hour == hour && utc_time->tm_min >= min) {
-                    auto hostname = get_hostname();
+    json::value check_hosts(const std::string & hosts) {
+        Fields status;
+        for (const auto & host : split_list(hosts, ";")) {
+            const bool is_up = is_port_open(host, "22", std::chrono::seconds(1));
+            status.emplace_back(host, is_up ? "OK" : "ERROR");
 #ifdef USESSL
-                    auto msg = std::string(":large_green_circle: *HOST AGENT OK* Host: [" + hostname + "]");
-                    send_message(getSlackInfraChannel(), msg, 60 * 60 * 24);
+            if (!is_up) {
+                notify_slack(":fire: :fire: :fire: *ERROR* HOST " + host + " *DOWN*", DEBOUNCE_TIME_SEC);
+            }
 #endif
-                }
-            }
         }
+        return json::array{as_json_object(status)};
     }
 
-    void handle_timeout(const boost::system::error_code& ec) {
-        int cnt = 0;
-        while (true) {
-            uint64_t current_time = time_current_seconds();
-            if (need_start("disk", current_time))       send_message(compose_message("disk"));
-            if (need_start("docker", current_time))     send_message(compose_message("docker"));
-            if (need_start("ps", current_time))         send_message(compose_message("ps"));
-            if (need_start("df", current_time))         send_message(compose_message("df"));
-            if (need_start("tcp", current_time))        send_message(compose_message("tcp"));
-            if (need_start("net", current_time))        send_message(compose_message("net"));
-            if (need_start("memory", current_time))     send_message(compose_message("memory"));
-            if (need_start("hostinfo", current_time))   send_message(compose_message("hostinfo"));
-            if (need_start("iftop", current_time))      send_message(compose_message("iftop"));
-            if (need_start("host", current_time))       send_message(compose_message("host"));
-            if (need_start("date", current_time))       send_message(compose_message("date"));
-            if (need_start("python", current_time))     send_message(compose_message("python"));
-            if (need_start("xtext", current_time))      send_message(compose_message("xtext"));
-            if (need_start("cpu", current_time))        send_message(compose_message("cpu"));
+    /** Checked every minute; sends nothing over UDP. */
+    json::value daily_report([[maybe_unused]] const std::string & utc_time) {
+#ifdef USESSL
+        const auto parts = split(utc_time, "-");
+        const std::time_t now = std::time(nullptr);
+        std::tm utc{};
+        gmtime_r(&now, &utc);
+        if (parts.size() == 2 && utc.tm_hour == atoi(parts[0].c_str()) && utc.tm_min >= atoi(parts[1].c_str())) {
+            notify_slack(":large_green_circle: *HOST AGENT OK* Host: [" + get_hostname() + "]", 60 * 60 * 24);
+        }
+#endif
+        return nullptr;
+    }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(1 * 500));
-            if (++cnt > 10000000) {
-                cnt = 0;
+#ifdef USESSL
+    /** Slack being unavailable must not cost the metric itself. */
+    void notify_slack(const std::string & message, int interval_sec) {
+        std::lock_guard lock(slack_mutex_);
+        const auto now = std::time(nullptr);
+        const auto sent = message_sent_map_.find(message);
+        if (sent != message_sent_map_.end() && now - sent->second < interval_sec) {
+            return;
+        }
+        try {
+            if (!slack_) {
+                slack_ = std::make_unique<SlackStatusSender>("hooks.slack.com", slack_app_url_);
             }
-            if (cnt % 120 == 0) {
-                check_send_daily_report();
-            }
+            slack_->send(message);
+            message_sent_map_[message] = now;
+        } catch (const std::exception & e) {
+            std::cerr << std::string("Slack: ") + e.what() + "\n";
         }
     }
+#endif
 };
 
 void usage_massage(const char * pname, const char * example) {
@@ -1619,13 +1395,14 @@ int main(int argc, char* argv[]) {
         std::cout << "\"" << argv[0] << "\" started. Version: " << VERSION << "\n";
         std::cout << "address: [" << address << "]   port: [" << port << "] default timeout: [" << timeout_sec << "] sec; " <<  params << "\n";
 
-        // Checked before daemonize(), which closes stderr.
-        for (const auto * action : {"kill_cpu", "kill_mem"}) {
-            if (std::string(params).find(action) != std::string::npos) {
-                std::cerr << "ERROR: '" << action << "' is disabled: it is not implemented safely yet, "
-                          << "no process will be killed. Other actions continue.\n";
-            }
+        // Both before daemonize(): it closes stderr and changes the working directory.
+        std::string actions_text = params;
+        if (actions_text.rfind("--actions=", 0) == 0) {
+            actions_text.erase(0, strlen("--actions="));
         }
+        boost::erase_all(actions_text, "\"");
+        const auto actions = parse_actions(actions_text, static_cast<unsigned>(std::max(atoi(timeout_sec), 1)));
+        const auto iftop_file = std::filesystem::absolute("iftop-result.txt").string();
 
         if (need_daemonize) {
             std::cout << "Run as daemon...\n";
@@ -1634,8 +1411,13 @@ int main(int argc, char* argv[]) {
 
         boost::asio::io_context ioc;
 
-        auto timer = boost::asio::steady_timer(ioc);
-        tick(timer, 10);
+        boost::asio::signal_set signals(ioc, SIGINT, SIGTERM);
+        signals.async_wait([&ioc](const boost::system::error_code & ec, int) {
+            if (!ec) {
+                stopping = true;
+                ioc.stop();
+            }
+        });
 
         // [AI-NEW] Optionally start TCP server (runs in its own thread/io_context).
         std::unique_ptr<TcpServer> tcp_server;
@@ -1644,10 +1426,10 @@ int main(int argc, char* argv[]) {
         }
 
         Agent agent(ioc,
-                     atoi(timeout_sec),
                      boost::asio::ip::make_address(address),
                      (short unsigned)atoi(port),
-                     params,
+                     actions,
+                     iftop_file,
                      SLACK_PATH,
                      self_print,
                      tcp_server.get());  // [AI-NEW]

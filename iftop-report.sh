@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-excho "Flush iftop statistic into a file - top 30 linws - one second based"
+echo "Flush iftop statistic into a file - top 30 lines - one second based"
 # https://www.geeksforgeeks.org/iftop-command-in-linux-with-examples/
 
 count=1
