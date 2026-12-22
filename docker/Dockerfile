@@ -38,5 +38,6 @@ FROM docker.io/library/alpine:${ALPINE} AS runtime
 RUN apk add --no-cache procps-ng iproute2-ss ca-certificates tzdata
 COPY --from=build /build/dsp /usr/local/bin/sys_monitor_agent
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY LICENSE /usr/share/licenses/sys_monitor_agent/LICENSE
 USER 65534:65534
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/entrypoint.sh"]

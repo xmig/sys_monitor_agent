@@ -21,7 +21,7 @@ for arch in "$@"; do
     "$engine" cp "$container:/sys_monitor_agent" "dist/$name/sys_monitor_agent"
     "$engine" rm "$container" >/dev/null
     chmod 755 "dist/$name/sys_monitor_agent"
-    cp README.md install-service.sh sys_monitor_agent.service sys_monitor_agent.env.example "dist/$name/"
+    cp LICENSE README.md install-service.sh sys_monitor_agent.service sys_monitor_agent.env.example "dist/$name/"
     tar -C dist -czf "dist/$name.tar.gz" "$name"
 done
 

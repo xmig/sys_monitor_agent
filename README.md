@@ -72,3 +72,6 @@ Building them here, with Docker or CONTAINER_ENGINE=podman:
 docker/build.sh                 - dist/*.tar.gz for both architectures
 docker/test-distros.sh          - run the binary in the images of 18 distributions
 Publishing: set VERSION in sys_monitor_agent.cpp, then push a tag vVERSION.
+
+
+License: MIT, see LICENSE.
