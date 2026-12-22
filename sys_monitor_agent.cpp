@@ -78,7 +78,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.16.0 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
+std::string VERSION = "1.16.1 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -525,9 +525,15 @@ json::value network_usage() {
         auto rate = [duration](uint64_t from, uint64_t to) {
             return to >= from ? static_cast<double>(to - from) / duration : 0.0;   // counter was reset
         };
+        const double read = rate(before->second.rx_bytes, stats.rx_bytes);
+        const double transfer = rate(before->second.tx_bytes, stats.tx_bytes);
+        // "read" and "transfer" are the same rates under their old names: the backend takes
+        // those for counters since boot and stores their differences.
         result.push_back({{"name", valid_utf8(name)},
-                          {"read", rate(before->second.rx_bytes, stats.rx_bytes)},
-                          {"transfer", rate(before->second.tx_bytes, stats.tx_bytes)}});
+                          {"read", read},
+                          {"transfer", transfer},
+                          {"read_bytes_per_s", read},
+                          {"transfer_bytes_per_s", transfer}});
     }
     previous = std::move(current);
     previous_time = now;
