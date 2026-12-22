@@ -1,0 +1,6 @@
+*
+!CMakeLists.txt
+!sys_monitor_agent.cpp
+!boost_json.cpp
+!docker/entrypoint.sh
+!LICENSE
