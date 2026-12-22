@@ -56,8 +56,18 @@ check() {
     printf 'ok    %-45s also:%s\n' "$image" "${extra:- -}"
 }
 
+# JOBS at a time; each one mostly waits
 failed=0
+pids=()
 for image in "${images[@]}"; do
-    check "$image" || failed=1
+    check "$image" &
+    pids+=("$!")
+    if [[ ${#pids[@]} -ge ${JOBS:-4} ]]; then
+        wait "${pids[0]}" || failed=1
+        pids=("${pids[@]:1}")
+    fi
+done
+for pid in ${pids[@]+"${pids[@]}"}; do
+    wait "$pid" || failed=1
 done
 exit "$failed"

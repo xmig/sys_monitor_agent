@@ -79,7 +79,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.17.0 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
+std::string VERSION = "1.17.1 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";

@@ -68,10 +68,7 @@ In Docker (settings as in sys_monitor_agent.env.example, see docker/compose.yml)
 SYSMON_ADDRESS=... SYSMON_APIKEY=... docker compose -f docker/compose.yml up -d
 The image has no docker client and no iftop, so those two actions do not work in it.
 
-Building them here, with Docker or CONTAINER_ENGINE=podman:
-docker/build.sh                 - dist/*.tar.gz for both architectures
-docker/test-distros.sh          - run the binary in the images of 18 distributions
-Publishing: set VERSION in sys_monitor_agent.cpp, then push a tag vVERSION.
+Building, testing and publishing them: ./release.sh, described in RELEASING.md.
 
 
-License: MIT, see LICENSE.
+License: MIT, see LICENSE. Libraries inside the ready builds: THIRD_PARTY_LICENSES.
