@@ -1,4 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Builds ./sys_monitor_agent on Linux and macOS.
+# With Slack support: ./compile.sh -DUSE_SSL=ON
+set -euo pipefail
+cd "$(dirname "$0")"
 
-## for support SSL required
-c++ -o sys_monitor_agent sys_monitor_agent.cpp -lboost_system -lboost_filesystem -lssl -lcrypto -lboost_thread -lpthread
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "$@"
+cmake --build build
+cp build/dsp sys_monitor_agent

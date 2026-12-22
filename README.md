@@ -4,10 +4,15 @@ collects statistics and sent it via UDP / Multicast as Json files.
 
 Compiling:
 sudo apt-get update
-sudo apt-get install libssl-dev
-sudo apt install -y libboost-all-dev
+sudo apt-get install -y g++ cmake libboost-dev
+./compile.sh
 
-g++ -o https_post https_post.cpp -lboost_system -lboost_filesystem -lssl -lcrypto -lboost_thread -lpthread
+macOS (debugging only):
+brew install cmake boost
+./compile.sh
+
+With Slack notifications (needs libssl-dev / openssl@3):
+./compile.sh -DUSE_SSL=ON
 
 
 Starting:
