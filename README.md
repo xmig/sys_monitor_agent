@@ -26,6 +26,17 @@ df:SEC[/;/data]     - almost the same as 'disk'
 memory:SEC          - memory usage
 python:SEC          - Python processes
 docker:SEC          - docker containers
+net:SEC             - network rates, bytes per second
+tcp:SEC             - listening TCP sockets
+hostinfo:SEC        - OS and kernel
+host:SEC[h1;h2]     - whether port 22 of the hosts is open
+diskio:SEC          - disk throughput, operations, latency, load   (Linux only)
+psi:SEC             - time lost waiting for CPU, memory and disks  (Linux 4.20+)
+vmstat:SEC          - swapping, major page faults, OOM kills       (Linux only)
+
+--tcpport=PORT      - also serve the packets over TCP, one per line
+--tcphost=ADDRESS   - where to listen, 127.0.0.1 by default. There is no authorization
+                      and packets carry the appkey, so think before opening it to the network
 
 example - for test print:
 ./sys_monitor_agent 127.0.0.1 9999 30 --actions='tcp:30,disk:30[/],ps:30,df:30[/],net:30,memory:30,python:30,docker:60' -p

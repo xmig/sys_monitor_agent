@@ -41,6 +41,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -77,7 +78,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.15.0 (free) tcp host dailyreport hostinfo iftop xtest";
+std::string VERSION = "1.16.0 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -674,8 +675,8 @@ double calculate_CPU_usage(const CPUStats& start, const CPUStats& end) {
     return total > 0 ? std::clamp(100.0 * static_cast<double>(busy) / static_cast<double>(total), 0.0, 100.0) : 0.0;
 }
 
-/** Usage since the previous call. Not reentrant, see network_usage(). */
-json::array cpu_usage() {
+/** Usage since the previous call, per core and by kind. Not reentrant, see network_usage(). */
+json::object cpu_usage() {
     static std::vector<CPUStats> previous;
     if (previous.empty()) {
         previous = read_CPU_stats();
@@ -683,10 +684,28 @@ json::array cpu_usage() {
     }
     auto current = read_CPU_stats();
 
-    json::array result;
+    json::array usage;
     for (size_t i = 0; i < std::min(previous.size(), current.size()); i++) {
-        result.push_back(calculate_CPU_usage(previous[i], current[i]));
+        usage.push_back(calculate_CPU_usage(previous[i], current[i]));
     }
+    json::object result;
+    result["cpu"] = std::move(usage);
+
+    const CPUStats & a = previous[0];   // the whole machine
+    const CPUStats & b = current[0];
+    auto growth = [](uint64_t from, uint64_t to) { return to >= from ? static_cast<double>(to - from) : 0.0; };
+    const double user = growth(a.user + a.nice, b.user + b.nice);
+    const double system = growth(a.system + a.irq + a.softirq, b.system + b.irq + b.softirq);
+    const double iowait = growth(a.iowait, b.iowait);
+    const double steal = growth(a.steal, b.steal);
+    const double total = user + system + iowait + steal + growth(a.idle, b.idle);
+    auto percent = [total](double ticks) { return total > 0 ? 100 * ticks / total : 0.0; };
+    result["user_percent"] = percent(user);
+    result["system_percent"] = percent(system);
+#ifndef __APPLE__   // macOS does not count these
+    result["iowait_percent"] = percent(iowait);
+    result["steal_percent"] = percent(steal);
+#endif
     previous = std::move(current);
     return result;
 }
@@ -695,8 +714,7 @@ json::value cpu_report() {
     double load[3] = {0, 0, 0};
     getloadavg(load, 3);
 
-    json::object result;
-    result["cpu"] = cpu_usage();
+    json::object result = cpu_usage();
     result["uptime"] = get_uptime();
     result["loadavg"] = json::array{load[0], load[1], load[2]};
     return result;
@@ -714,7 +732,15 @@ json::value disk_space(const std::string & mount_point_str) {
         const uint64_t total = static_cast<uint64_t>(buf.f_blocks) * buf.f_frsize;
         const uint64_t free = static_cast<uint64_t>(buf.f_bfree) * buf.f_frsize;
         const uint64_t usage = total > 0 ? (total - free) * 100 / total : 0;   // /proc and alike have no blocks
-        result.push_back({{"mounted", valid_utf8(path)}, {"total", total}, {"free", free}, {"usage", usage}});
+        json::object item{{"mounted", valid_utf8(path)}, {"total", total}, {"free", free}, {"usage", usage}};
+        if (buf.f_files > 0) {  // btrfs and some others have no fixed number of inodes
+            const uint64_t inodes = buf.f_files, inodes_free = buf.f_ffree;
+            item["inodes_total"] = inodes;
+            item["inodes_free"] = inodes_free;
+            item["inodes_usage_percent"] = 100.0 * static_cast<double>(inodes - std::min(inodes, inodes_free))
+                                         / static_cast<double>(inodes);
+        }
+        result.push_back(std::move(item));
     }
     return result;
 }
@@ -880,6 +906,210 @@ json::value current_date() {
     return json::value(std::string(date) + fraction + " " + zone + " " + offset_text);
 }
 
+#ifndef __APPLE__
+/** Growth of a kernel counter per second; 0 if the counter was reset. */
+double rate_per_second(uint64_t from, uint64_t to, double seconds) {
+    return to >= from ? static_cast<double>(to - from) / seconds : 0.0;
+}
+
+/**
+ * Two samples of T: the previous call's and a fresh one. The first call waits a second between them.
+ * Every metric keeps its own instance; not reentrant, see network_usage().
+ */
+template <typename T>
+class Sampler {
+public:
+    explicit Sampler(std::function<T()> read) : read_(std::move(read)) {}
+
+    /** Calls report(before, after, seconds between them). */
+    template <typename Report>
+    json::value sample(Report report) {
+        using clock = std::chrono::steady_clock;
+        if (!previous_) {
+            previous_ = read_();
+            previous_time_ = clock::now();
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        T current = read_();
+        const auto now = clock::now();
+        const double seconds = std::max(std::chrono::duration<double>(now - previous_time_).count(), 0.001);
+        json::value result = report(*previous_, current, seconds);
+        previous_ = std::move(current);
+        previous_time_ = now;
+        return result;
+    }
+
+private:
+    std::function<T()> read_;
+    std::optional<T> previous_;
+    std::chrono::steady_clock::time_point previous_time_;
+};
+
+struct DiskStats {
+    uint64_t reads = 0, read_sectors = 0, read_ms = 0;
+    uint64_t writes = 0, write_sectors = 0, write_ms = 0;
+    uint64_t busy_ms = 0, queue_ms = 0;
+};
+
+/** Whole devices only: partitions would count the same operations twice. */
+std::map<std::string, DiskStats> read_disk_stats() {
+    std::ifstream file("/proc/diskstats");
+    if (!file.is_open()) {
+        throw std::runtime_error("cannot open /proc/diskstats");
+    }
+    std::map<std::string, DiskStats> result;
+    std::string line;
+    while (std::getline(file, line)) {
+        std::istringstream iss(line);
+        std::string major, minor, name;
+        uint64_t reads_merged, writes_merged, in_flight;
+        DiskStats s;
+        if (!(iss >> major >> minor >> name >> s.reads >> reads_merged >> s.read_sectors >> s.read_ms
+                  >> s.writes >> writes_merged >> s.write_sectors >> s.write_ms
+                  >> in_flight >> s.busy_ms >> s.queue_ms)) {
+            continue;
+        }
+        const bool is_virtual = name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0;
+        std::string sys_name = name;
+        boost::replace_all(sys_name, "/", "!");
+        std::error_code ec;
+        if (!is_virtual && s.reads + s.writes > 0 && std::filesystem::exists("/sys/block/" + sys_name, ec)) {
+            result[name] = s;
+        }
+    }
+    return result;
+}
+
+json::value disk_io() {
+    static Sampler<std::map<std::string, DiskStats>> sampler(read_disk_stats);
+    return sampler.sample([](const auto & before, const auto & after, double seconds) {
+        constexpr uint64_t sector = 512;    // the unit of /proc/diskstats on any device
+        json::array result;
+        for (const auto & [name, b] : after) {
+            const auto found = before.find(name);
+            if (found == before.end()) {
+                continue;
+            }
+            const DiskStats & a = found->second;
+            const double reads = rate_per_second(a.reads, b.reads, seconds);
+            const double writes = rate_per_second(a.writes, b.writes, seconds);
+            const double wait_ms = rate_per_second(a.read_ms, b.read_ms, seconds)
+                                 + rate_per_second(a.write_ms, b.write_ms, seconds);
+            result.push_back({
+                {"name", valid_utf8(name)},
+                {"read_bytes_per_s", rate_per_second(a.read_sectors * sector, b.read_sectors * sector, seconds)},
+                {"write_bytes_per_s", rate_per_second(a.write_sectors * sector, b.write_sectors * sector, seconds)},
+                {"reads_per_s", reads},
+                {"writes_per_s", writes},
+                {"await_ms", reads + writes > 0 ? wait_ms / (reads + writes) : 0.0},
+                {"busy_percent", std::min(rate_per_second(a.busy_ms, b.busy_ms, seconds) / 10, 100.0)},
+                {"queue_depth", rate_per_second(a.queue_ms, b.queue_ms, seconds) / 1000}});
+        }
+        return json::value(std::move(result));
+    });
+}
+
+struct Pressure {
+    double some_avg10 = 0, full_avg10 = 0;
+    uint64_t some_us = 0, full_us = 0;
+};
+
+std::map<std::string, Pressure> read_pressure() {
+    std::map<std::string, Pressure> result;
+    for (const std::string name : {"cpu", "memory", "io"}) {
+        std::ifstream file("/proc/pressure/" + name);
+        std::string line;
+        while (std::getline(file, line)) {
+            char kind[8];
+            double avg10;
+            unsigned long long total;
+            if (std::sscanf(line.c_str(), "%7s avg10=%lf avg60=%*f avg300=%*f total=%llu", kind, &avg10, &total) != 3) {
+                continue;
+            }
+            auto & pressure = result[name];
+            if (std::string(kind) == "some") {
+                pressure.some_avg10 = avg10;
+                pressure.some_us = total;
+            } else {
+                pressure.full_avg10 = avg10;
+                pressure.full_us = total;
+            }
+        }
+    }
+    if (result.empty()) {
+        throw std::runtime_error("no /proc/pressure: needs Linux 4.20+, some systems also need the psi=1 boot option");
+    }
+    return result;
+}
+
+/** Share of time when some or all of the tasks were waiting for a resource. */
+json::value pressure_stall() {
+    static Sampler<std::map<std::string, Pressure>> sampler(read_pressure);
+    return sampler.sample([](const auto & before, const auto & after, double seconds) {
+        json::array result;
+        for (const auto & [name, b] : after) {
+            const auto found = before.find(name);
+            if (found == before.end()) {
+                continue;
+            }
+            // microseconds per second -> percent, over the whole interval between packets
+            auto percent = [seconds](uint64_t from, uint64_t to) {
+                return std::min(rate_per_second(from, to, seconds) / 10000, 100.0);
+            };
+            json::object item;
+            item["name"] = name;
+            item["some_percent"] = percent(found->second.some_us, b.some_us);
+            item["some_avg10_percent"] = b.some_avg10;
+            if (name != "cpu") {    // has no meaning for the CPU of a whole machine
+                item["full_percent"] = percent(found->second.full_us, b.full_us);
+                item["full_avg10_percent"] = b.full_avg10;
+            }
+            result.push_back(std::move(item));
+        }
+        return json::value(std::move(result));
+    });
+}
+
+std::map<std::string, uint64_t> read_vmstat() {
+    std::ifstream file("/proc/vmstat");
+    std::map<std::string, uint64_t> result;
+    std::string name;
+    uint64_t value;
+    while (file >> name >> value) {
+        if (name == "pswpin" || name == "pswpout" || name == "pgmajfault" || name == "oom_kill") {
+            result[name] = value;
+        }
+    }
+    if (result.empty()) {
+        throw std::runtime_error("cannot read /proc/vmstat");
+    }
+    return result;
+}
+
+json::value memory_events() {
+    static Sampler<std::map<std::string, uint64_t>> sampler(read_vmstat);
+    return sampler.sample([](auto & before, auto & after, double seconds) {
+        const auto page = static_cast<double>(sysconf(_SC_PAGESIZE));
+        json::object result;
+        // a kernel may lack some of the counters
+        auto add_rate = [&](const char * field, const char * counter, double unit) {
+            if (after.count(counter) && before.count(counter)) {
+                result[field] = rate_per_second(before.at(counter), after.at(counter), seconds) * unit;
+            }
+        };
+        add_rate("swap_in_bytes_per_s", "pswpin", page);
+        add_rate("swap_out_bytes_per_s", "pswpout", page);
+        add_rate("major_faults_per_s", "pgmajfault", 1);
+        if (after.count("oom_kill") && before.count("oom_kill")) {
+            const uint64_t from = before.at("oom_kill"), to = after.at("oom_kill");
+            result["oom_kills"] = to >= from ? to - from : 0;   // since the previous packet
+            result["oom_kills_total"] = to;                     // since boot: survives a lost packet
+        }
+        return json::value(std::move(result));
+    });
+}
+#endif
+
 /** Whether the TCP port accepts connections. */
 bool is_port_open(const std::string & host, const std::string & port, std::chrono::milliseconds timeout) {
     boost::asio::io_context ioc;
@@ -959,12 +1189,26 @@ public:
     // [AI-NEW] Queue a message for delivery. Thread-safe only when called from
     // the TcpServer's io_context (i.e., via boost::asio::post).
     void deliver(const std::string& msg) {
+        if (!socket_.is_open()) return;
+        if (queued_bytes_ + msg.size() > MAX_QUEUED_BYTES) {
+            std::cerr << "TCP client is too slow, disconnected\n";
+            close();
+            return;
+        }
+        queued_bytes_ += msg.size() + 1;
         bool idle = write_queue_.empty();
         write_queue_.push_back(msg + "\n");
         if (idle) do_write();
     }
 
 private:
+    static constexpr size_t MAX_QUEUED_BYTES = 8 * 1024 * 1024;
+
+    void close() {
+        boost::system::error_code ec;
+        socket_.close(ec);
+    }
+
     // [AI-NEW] Read loop solely to detect client disconnect.
     void do_read() {
         auto self = shared_from_this();
@@ -982,16 +1226,18 @@ private:
             boost::asio::buffer(write_queue_.front()),
             [this, self](boost::system::error_code ec, std::size_t) {
                 if (!ec) {
+                    queued_bytes_ -= write_queue_.front().size();
                     write_queue_.pop_front();
                     if (!write_queue_.empty()) do_write();
                 } else {
-                    socket_.close();
+                    close();
                 }
             });
     }
 
     boost::asio::ip::tcp::socket socket_;
     std::deque<std::string>      write_queue_;
+    size_t                       queued_bytes_ = 0;
     std::array<char, 64>         read_buf_;
 };
 
@@ -1000,11 +1246,11 @@ private:
 // Call broadcast() from any thread — it posts to the server's io_context.
 class TcpServer {
 public:
-    explicit TcpServer(unsigned short port)
-        : acceptor_(ioc_, {boost::asio::ip::tcp::v4(), port}) {
+    TcpServer(const boost::asio::ip::address & address, unsigned short port)
+        : acceptor_(ioc_, {address, port}) {
         do_accept();
         thread_ = std::thread([this]{ run(); });
-        std::cout << "TCP Server listening on port " << port << "\n";
+        std::cout << "TCP Server listening on " << address << ":" << port << "\n";
     }
 
     ~TcpServer() {
@@ -1079,7 +1325,7 @@ struct ActionSpec {
 std::vector<ActionSpec> parse_actions(const std::string & text, unsigned default_period_sec) {
     static const std::set<std::string> known{
         "disk", "docker", "ps", "df", "tcp", "net", "memory", "hostinfo", "iftop",
-        "host", "date", "python", "xtest", "cpu", "dailyreport"};
+        "host", "date", "python", "xtest", "cpu", "dailyreport", "diskio", "psi", "vmstat"};
 
     std::vector<ActionSpec> result;
     for (auto item : split_list(text, ",")) {
@@ -1111,6 +1357,12 @@ std::vector<ActionSpec> parse_actions(const std::string & text, unsigned default
             std::cerr << "ERROR: unknown action '" << spec.name << "' is ignored.\n";
             continue;
         }
+#ifdef __APPLE__
+        if (spec.name == "diskio" || spec.name == "psi" || spec.name == "vmstat") {
+            std::cerr << "ERROR: action '" << spec.name << "' is ignored: it works only on Linux.\n";
+            continue;
+        }
+#endif
         if (std::any_of(result.begin(), result.end(), [&](const auto & s) { return s.name == spec.name; })) {
             std::cerr << "ERROR: action '" << spec.name << "' is repeated, only the first one is used.\n";
             continue;
@@ -1223,6 +1475,11 @@ private:
         if (name == "tcp")          return tcp_sockets;
         if (name == "docker")       return docker_containers;
         if (name == "date")         return current_date;
+#ifndef __APPLE__
+        if (name == "diskio")       return disk_io;
+        if (name == "psi")          return pressure_stall;
+        if (name == "vmstat")       return memory_events;
+#endif
         if (name == "ps")           return [] { return processes(""); };
         if (name == "python")       return [] { return processes("python"); };
         if (name == "xtest")        return [] { return processes("XTEST"); };
@@ -1258,7 +1515,11 @@ private:
             if (!message.empty()) {
                 send_message(message);
             }
-            metric.next = std::max(metric.next + metric.period, clock::now());
+            // Late: skip the missed turns, rates over a tiny interval would be noise.
+            metric.next += metric.period;
+            if (const auto now = clock::now(); metric.next <= now) {
+                metric.next = now + metric.period;
+            }
             schedule(metric);
         });
     }
@@ -1327,12 +1588,16 @@ private:
 
 void usage_massage(const char * pname, const char * example) {
     std::cerr << "VERSION: [" << VERSION  << "]\n";
-    std::cerr << "USAGE:" << pname << " <multicast group / UDP IP > <port> <default_timeout_sec> [--apikey= API_KEY] [--actions=\"cpu:N,disk:N[<mount1;mount2;..>],df:N[<mount1;..>],ps:N,python:N,iftop:N,hostinfo:N,docker:N\", ...] [--tcpport=<port>] [-d | -p]\n";  // [AI-NEW] --tcpport
+    std::cerr << "USAGE:" << pname << " <multicast group / UDP IP > <port> <default_timeout_sec> [--apikey= API_KEY] [--actions=\"cpu:N,disk:N[<mount1;mount2;..>],df:N[<mount1;..>],ps:N,python:N,iftop:N,hostinfo:N,docker:N,diskio:N,psi:N,vmstat:N\", ...] [--tcpport=<port>] [--tcphost=127.0.0.1] [-d | -p]\n";  // [AI-NEW] --tcpport
     std::cerr << "FULL EXAMPLE: " << pname << " 127.0.0.1 6666 60 --actions=" << example << " --tcpport=7777\n";  // [AI-NEW]
 }
 
 int main(int argc, char* argv[]) {
-    auto params = "\"cpu:5,disk:120[/],df:120[/;/data],dailyreport[7-00],ps:30,net:20,memory:30,python:30,tcp:30,hostinfo,docker:120\"";
+    auto params = "\"cpu:5,disk:120[/],df:120[/;/data],dailyreport[7-00],ps:30,net:20,memory:30,python:30,tcp:30,hostinfo,docker:120"
+#ifndef __APPLE__
+                  ",diskio:30,psi:30,vmstat:30"
+#endif
+                  "\"";
     auto apikey = "";
     auto securekey = "";
     auto slack_path = "";
@@ -1347,6 +1612,7 @@ int main(int argc, char* argv[]) {
         auto timeout_sec = argv[3];
         bool need_daemonize = false;
         bool self_print = false;
+        std::string tcp_host = "127.0.0.1";  // packets carry the appkey and command lines
         int  tcp_port = 0;  // [AI-NEW] 0 = TCP server disabled
 
         for (auto i=4; i<argc; i++) {
@@ -1375,6 +1641,10 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
+            if(std::string(argv[i]).find("--tcphost=") == 0) {
+                tcp_host = argv[i] + strlen("--tcphost=");
+                continue;
+            }
             if(std::string(argv[i]).find("--tcpport=") == 0) {  // [AI-NEW]
                 tcp_port = atoi(argv[i] + strlen("--tcpport="));
                 continue;
@@ -1422,7 +1692,7 @@ int main(int argc, char* argv[]) {
         // [AI-NEW] Optionally start TCP server (runs in its own thread/io_context).
         std::unique_ptr<TcpServer> tcp_server;
         if (tcp_port > 0) {
-            tcp_server = std::make_unique<TcpServer>((unsigned short)tcp_port);
+            tcp_server = std::make_unique<TcpServer>(boost::asio::ip::make_address(tcp_host), (unsigned short)tcp_port);
         }
 
         Agent agent(ioc,
