@@ -49,7 +49,7 @@
 #include <utility>
 #include <boost/algorithm/string.hpp>
 #include <boost/asio.hpp>
-#include <boost/json/src.hpp>   // header-only: the library is compiled into this file
+#include <boost/json.hpp>   // implemented in boost_json.cpp
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,12 +62,13 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 
-// [AI] USESSL отключён по умолчанию. Без него: нет Slack-уведомлений, нет проверки хостов
-// [AI] в реальном времени (блок `host` всегда возвращает статус "OK" без реальной проверки).
+// [AI] USESSL отключён по умолчанию. Без него нет Slack-уведомлений.
 // [AI] Для включения: cmake -DUSE_SSL=ON (или g++ -DUSESSL ... -lssl -lcrypto).
 #ifdef USESSL
-#include <openssl/rand.h>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/ssl.hpp>
 namespace ssl = boost::asio::ssl;
 #endif
@@ -78,7 +79,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.16.2 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
+std::string VERSION = "1.16.3 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -116,52 +117,6 @@ void daemonize() {
     open("/dev/null", O_WRONLY);
 }
 
-#ifdef USESSL
-class SlackStatusSender {
-private:
-    boost::asio::io_context ioc_;
-    ssl::context ctx_;
-    boost::asio::ip::tcp::resolver resolver_;
-    std::string hostname_;
-    std::string target_;
-    boost::asio::ip::basic_resolver_results<boost::asio::ip::tcp> host_resolved_;
-public:
-    SlackStatusSender(const std::string hostname, const std::string target)
-            :ioc_{}
-            ,ctx_{ssl::context::tlsv12_client}
-            ,resolver_(ioc_)
-            ,hostname_{hostname}
-            ,target_{target} {
-        ctx_.set_default_verify_paths();
-        host_resolved_ = resolver_.resolve(hostname, "https");
-    }
-
-    void send(const std::string & message)  {
-
-        beast::ssl_stream<beast::tcp_stream> stream_(ioc_, ctx_);
-        auto _ = beast::get_lowest_layer(stream_).connect(host_resolved_);
-        stream_.handshake(ssl::stream_base::client);
-
-        http::request<http::string_body> req{http::verb::post, target_, 11};
-        req.set(http::field::host, hostname_);
-        req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
-        req.set(http::field::content_type, "application/json");
-
-        req.body() = json::serialize(json::object{{"text", message}});
-
-        req.prepare_payload();
-
-        http::write(stream_, req);
-
-        beast::flat_buffer buffer;
-        http::response<http::dynamic_body> res;
-        http::read(stream_, buffer, res);
-
-        beast::error_code ec;
-        stream_.shutdown(ec);
-    }
-};
-#endif
 
 
 
@@ -1321,6 +1276,76 @@ private:
 };
 
 
+#ifdef USESSL
+/**
+ * Posts one message to a Slack webhook; throws if it was not accepted within SLACK_TIMEOUT.
+ * The certificate must be valid for the host: the webhook path is a secret and must not reach
+ * anyone else.
+ */
+constexpr const char * SLACK_HOST = "hooks.slack.com";
+constexpr std::chrono::seconds SLACK_TIMEOUT{10};
+
+boost::asio::awaitable<void> post_to_slack(ssl::context & context, std::string target, std::string body) {
+    using boost::asio::use_awaitable;
+    const auto executor = co_await boost::asio::this_coro::executor;
+
+    beast::ssl_stream<beast::tcp_stream> stream(executor, context);
+    stream.set_verify_mode(ssl::verify_peer);
+    stream.set_verify_callback(ssl::host_name_verification(SLACK_HOST));
+    // SNI: the server chooses its certificate by this name
+    if (!SSL_set_tlsext_host_name(stream.native_handle(), SLACK_HOST)) {
+        throw std::runtime_error("cannot set the TLS server name");
+    }
+
+    boost::asio::ip::tcp::resolver resolver(executor);
+    const auto endpoints = co_await resolver.async_resolve(SLACK_HOST, "https", use_awaitable);
+    co_await beast::get_lowest_layer(stream).async_connect(endpoints, use_awaitable);
+    co_await stream.async_handshake(ssl::stream_base::client, use_awaitable);
+
+    http::request<http::string_body> request{http::verb::post, target, 11};
+    request.set(http::field::host, SLACK_HOST);
+    request.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
+    request.set(http::field::content_type, "application/json");
+    request.set(http::field::connection, "close");
+    request.body() = std::move(body);
+    request.prepare_payload();
+    co_await http::async_write(stream, request, use_awaitable);
+
+    beast::flat_buffer buffer;
+    http::response<http::string_body> response;
+    co_await http::async_read(stream, buffer, response, use_awaitable);
+    if (response.result() != http::status::ok) {
+        throw std::runtime_error("answered " + std::to_string(response.result_int()) + " "
+                                 + truncate_utf8(response.body(), 200));
+    }
+    // The answer is complete, so the connection is dropped without waiting for a TLS shutdown.
+}
+
+void send_to_slack(const std::string & target, const std::string & message) {
+    ssl::context context{ssl::context::tls_client};
+    context.set_options(ssl::context::default_workarounds | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
+    context.set_default_verify_paths();
+
+    boost::asio::io_context ioc;
+    bool done = false;
+    std::exception_ptr error;
+    boost::asio::co_spawn(ioc,
+                          post_to_slack(context, target, json::serialize(json::object{{"text", valid_utf8(message)}})),
+                          [&](std::exception_ptr e) { done = true; error = e; });
+
+    const auto deadline = std::chrono::steady_clock::now() + SLACK_TIMEOUT;
+    while (!done && !stopping && std::chrono::steady_clock::now() < deadline) {
+        ioc.run_for(std::chrono::milliseconds(200));
+    }
+    if (!done) {
+        throw std::runtime_error(stopping ? "interrupted" : "timed out");
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+#endif
+
 struct ActionSpec {
     std::string name;
     unsigned period_sec;
@@ -1405,8 +1430,8 @@ private:
     std::vector<std::unique_ptr<Metric>> metrics_;
 
 #ifdef USESSL
-    std::mutex slack_mutex_;    // workers share the sender and the debounce map
-    std::unique_ptr<SlackStatusSender> slack_;
+    std::mutex slack_mutex_;    // workers share the members below
+    clock::time_point slack_retry_at_{};
     std::unordered_map<std::string, std::time_t> message_sent_map_;
 #endif
     boost::asio::thread_pool workers_{2};   // last member: stops before the rest is destroyed
@@ -1573,19 +1598,24 @@ private:
 #ifdef USESSL
     /** Slack being unavailable must not cost the metric itself. */
     void notify_slack(const std::string & message, int interval_sec) {
+        if (slack_app_url_.empty()) {
+            return;
+        }
         std::lock_guard lock(slack_mutex_);
         const auto now = std::time(nullptr);
         const auto sent = message_sent_map_.find(message);
         if (sent != message_sent_map_.end() && now - sent->second < interval_sec) {
             return;
         }
+        if (clock::now() < slack_retry_at_) {
+            return;     // the message is not lost: its check repeats while the problem lasts
+        }
         try {
-            if (!slack_) {
-                slack_ = std::make_unique<SlackStatusSender>("hooks.slack.com", slack_app_url_);
-            }
-            slack_->send(message);
+            send_to_slack(slack_app_url_, message);
             message_sent_map_[message] = now;
         } catch (const std::exception & e) {
+            // Every attempt may take SLACK_TIMEOUT, and it delays the check that sends it.
+            slack_retry_at_ = clock::now() + std::chrono::minutes(1);
             std::cerr << std::string("Slack: ") + e.what() + "\n";
         }
     }
@@ -1616,6 +1646,9 @@ int main(int argc, char* argv[]) {
         // Unlike --apikey, the environment is not shown by `ps`, which this agent also broadcasts.
         if (const char * key = std::getenv("SYSMON_APIKEY"); key != nullptr && *key != '\0') {
             APP_KEY = key;
+        }
+        if (const char * path = std::getenv("SYSMON_SLACKPATH"); path != nullptr) {
+            SLACK_PATH = path;
         }
         auto address = argv[1];
         auto port = argv[2];
@@ -1675,6 +1708,11 @@ int main(int argc, char* argv[]) {
         std::cout << "\"" << argv[0] << "\" started. Version: " << VERSION << "\n";
         std::cout << "address: [" << address << "]   port: [" << port << "] default timeout: [" << timeout_sec << "] sec; " <<  params << "\n";
 
+#ifndef USESSL
+        if (!SLACK_PATH.empty()) {
+            std::cerr << "ERROR: Slack notifications need a build with ./compile.sh -DUSE_SSL=ON\n";
+        }
+#endif
         // Both before daemonize(): it closes stderr and changes the working directory.
         std::string actions_text = params;
         if (actions_text.rfind("--actions=", 0) == 0) {

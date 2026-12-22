@@ -52,3 +52,7 @@ sudo systemctl enable --now sys_monitor_agent
 journalctl -u sys_monitor_agent -f
 
 The API key may be given in the SYSMON_APIKEY environment variable: unlike --apikey, `ps` does not show it.
+
+Slack (a build with -DUSE_SSL=ON): the webhook path, /services/XXX/YYY/ZZZ, goes to SYSMON_SLACKPATH or
+--slackpath. Messages: a host of host:SEC[...] is down, and dailyreport[HH-MM] (UTC). The server needs the
+ca-certificates package: Slack's certificate is verified.

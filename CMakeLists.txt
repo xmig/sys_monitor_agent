@@ -17,6 +17,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# The agent spends its time waiting, and -O3 needs over 1.5 GB of memory to compile it with g++.
+set(CMAKE_CXX_FLAGS_RELEASE "-O1 -DNDEBUG")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -25,7 +28,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Boost REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 
-add_executable(${APP} sys_monitor_agent.cpp)
+add_executable(${APP} sys_monitor_agent.cpp boost_json.cpp)
 target_compile_options(${APP} PRIVATE -Wall -Wextra)
 target_link_libraries(${APP} PRIVATE Boost::headers Threads::Threads)
 
