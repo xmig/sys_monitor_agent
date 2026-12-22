@@ -56,3 +56,19 @@ The API key may be given in the SYSMON_APIKEY environment variable: unlike --api
 Slack (a build with -DUSE_SSL=ON): the webhook path, /services/XXX/YYY/ZZZ, goes to SYSMON_SLACKPATH or
 --slackpath. Messages: a host of host:SEC[...] is down, and dailyreport[HH-MM] (UTC). The server needs the
 ca-certificates package: Slack's certificate is verified.
+
+Ready builds
+One static file per architecture (amd64, arm64) runs on any Linux distribution. It includes Slack support.
+Archives are in GitHub Releases, images in ghcr.io/xmig/sys_monitor_agent.
+
+tar -xzf sys_monitor_agent-VERSION-linux-amd64.tar.gz && cd sys_monitor_agent-VERSION-linux-amd64
+sudo ./install-service.sh
+
+In Docker (settings as in sys_monitor_agent.env.example, see docker/compose.yml):
+SYSMON_ADDRESS=... SYSMON_APIKEY=... docker compose -f docker/compose.yml up -d
+The image has no docker client and no iftop, so those two actions do not work in it.
+
+Building them here, with Docker or CONTAINER_ENGINE=podman:
+docker/build.sh                 - dist/*.tar.gz for both architectures
+docker/test-distros.sh          - run the binary in the images of 18 distributions
+Publishing: set VERSION in sys_monitor_agent.cpp, then push a tag vVERSION.

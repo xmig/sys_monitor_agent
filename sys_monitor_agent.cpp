@@ -79,7 +79,7 @@ namespace json = boost::json;
 
 extern char ** environ;
 
-std::string VERSION = "1.16.3 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
+std::string VERSION = "1.17.0 (free) tcp host dailyreport hostinfo iftop xtest diskio psi vmstat";
 int DEBOUNCE_TIME_SEC = 10 * 60;
 
 std::string APP_KEY = "NEWTESTKEY";
@@ -1325,6 +1325,9 @@ void send_to_slack(const std::string & target, const std::string & message) {
     ssl::context context{ssl::context::tls_client};
     context.set_options(ssl::context::default_workarounds | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
     context.set_default_verify_paths();
+    // A static build looks for certificates where Debian keeps them; this is the place of RHEL and Amazon Linux.
+    boost::system::error_code no_such_file;
+    context.load_verify_file("/etc/pki/tls/certs/ca-bundle.crt", no_such_file);
 
     boost::asio::io_context ioc;
     bool done = false;
@@ -1639,6 +1642,10 @@ int main(int argc, char* argv[]) {
     auto slack_path = "";
     auto sysroot = "/";
     try {
+        if (argc == 2 && std::string(argv[1]) == "--version") {
+            std::cout << VERSION << "\n";
+            return EXIT_SUCCESS;
+        }
         if (argc < 4) {
             usage_massage(argv[0], params);
             return EXIT_FAILURE;

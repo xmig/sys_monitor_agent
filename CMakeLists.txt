@@ -12,6 +12,7 @@ project(monitor LANGUAGES CXX)
 set(APP dsp)
 
 option(USE_SSL "Slack notifications over HTTPS (needs OpenSSL)" OFF)
+option(STATIC "One file for any Linux; for musl only, glibc cannot resolve names when static" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -31,6 +32,12 @@ find_package(Threads REQUIRED)
 add_executable(${APP} sys_monitor_agent.cpp boost_json.cpp)
 target_compile_options(${APP} PRIVATE -Wall -Wextra)
 target_link_libraries(${APP} PRIVATE Boost::headers Threads::Threads)
+
+if(STATIC)
+    set(OPENSSL_USE_STATIC_LIBS ON)
+    # musl gives threads 128 KB of stack unless told otherwise
+    target_link_options(${APP} PRIVATE -static -s "LINKER:-z,stack-size=1048576")
+endif()
 
 if(USE_SSL)
     if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR)

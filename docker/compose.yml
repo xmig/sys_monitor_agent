@@ -1,0 +1,18 @@
+# Monitors the host, not the container: hence its process, network and file system namespaces.
+# On a server the systemd service (install-service.sh) sees more and needs less access.
+services:
+  sys_monitor_agent:
+    image: ghcr.io/xmig/sys_monitor_agent:latest
+    environment:
+      SYSMON_ADDRESS: ${SYSMON_ADDRESS:?the IP address of the backend}
+      SYSMON_PORT: ${SYSMON_PORT:-9999}
+      SYSMON_APIKEY: ${SYSMON_APIKEY:?the API key}
+      SYSMON_ACTIONS: "cpu:30,memory:30,net:30,tcp:30,ps:30,disk:60[/host],diskio:30,psi:30,vmstat:30"
+    network_mode: host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
